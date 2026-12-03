@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:18.6
+    cpus: 2
+    mem_limit: 4g
+    shm_size: 512m
+    environment:
+      POSTGRES_USER: benchmark
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set an alphanumeric PostgreSQL password}
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - track_io_timing=on
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    volumes:
+      - benchmark-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "benchmark"]
+      interval: 2s
+      retries: 30
+  app:
+    build: .
+    cpus: 1
+    mem_limit: 2g
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_URL: ${APP_URL:-http://127.0.0.1:8000}
+      APP_DEBUG: "false"
+      DATABASE_URL: postgres://benchmark:${POSTGRES_PASSWORD:?Set an alphanumeric PostgreSQL password}@db:5432/${BENCH_DB:-benchmark}
+      DB_CONNECTION: postgres
+      DB_MAX_CONNECTIONS: "10"
+      DB_TIME_PRECISION: "6"
+      FEED_MODE: ${FEED_MODE:-read}
+      BENCH_DIAGNOSTICS: ${BENCH_DIAGNOSTICS:-0}
+      NGE_CAP_TOKEN_KEY: ${NGE_CAP_TOKEN_KEY:-}
+    ports:
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
+
+volumes:
+  benchmark-data:

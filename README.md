@@ -1,0 +1,83 @@
+# Ngecap social API benchmark
+
+This repository implements variant A from the [Rust Social API Benchmark PRD](https://chatgpt.com/space/page_016f268e68148191a1d25f4e68055b87). It serves all 16 operations in [OpenAPI v0.1.0](openapi.yaml) through Laravel Rust 0.1.5 and its built-in ORM on PostgreSQL. The original [schema](schema.sql) is shared by both feed modes.
+
+Set `FEED_MODE=read` for the baseline. It queries posts by the viewer and their current followees. Set `FEED_MODE=write` for the ORM experiment derived from [Benchmark Feed Fan Out on Write](https://chatgpt.com/space/page_bab48997104c8191bf33ad6ec8d6fd92). It queries a delivery table and hydrates the resulting posts through the ORM. Every publish inserts deliveries for the author and current followers in the same transaction. Following backfills eligible posts, unfollowing drops those deliveries, and post deletion cascades. A PostgreSQL advisory transaction lock per author orders these changes against concurrent publishes. Both modes use read-only repeatable-read transactions and batch engagement lookups for returned posts.
+
+The PRD’s Laravel Rust + SQLx and Axum + SQLx comparators and the follow-up’s SQLx-to-SQLx experiment are separate from this implementation.
+
+## Start the API locally
+
+Install Docker Compose, PostgreSQL 18.6 client tools, Python 3.11 or later, and Rust through `rustup`. The package pins Rust 1.99.0 and Laravel Rust 0.1.5. The Compose services use PostgreSQL 18.6 and give the app 1 vCPU and 2 GiB and PostgreSQL 2 vCPU and 4 GiB. Give the Docker host enough capacity to enforce those budgets. Local functional checks can use a smaller host.
+
+```sh
+export POSTGRES_PASSWORD=$(openssl rand -hex 12)
+export NGE_CAP_TOKEN_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+export DATABASE_URL="postgres://benchmark:$POSTGRES_PASSWORD@127.0.0.1:5432/benchmark"
+export APP_URL=http://127.0.0.1:8000
+
+docker compose up -d --wait db
+cargo build --release --locked
+FIXTURE_SIZE=smoke benchmark/fixture.sh
+benchmark/prepare-tokens.sh
+docker compose up -d --build app
+```
+
+Use a new empty database for fixture generation. `FIXTURE_SIZE=smoke` gives a 200-account fixture. Omit the setting for the reference fixture of 100,000 accounts, 1 million posts, 5 million follows, 10 million likes, and 2 million comments. The reference celebrity is user `1` with exactly 10,000 followers. The manifest records actual counts, degree and engagement percentiles, a low-follower author, the generator seed, and the SHA-256 of the database dump. All accounts share the synthetic password `ngecap-fixture-password` and its fixture Argon2id hash. The API uses a separate dummy hash at the same cost for unknown usernames and permits up to eight simultaneous password verifications.
+
+Use a disposable database for conformance because the suite exercises writes. Set `BASE_URL` to the app address when it differs from the default.
+
+```sh
+python3 benchmark/conformance.py
+```
+
+To test the second mode, restore the snapshot to a new database and rebuild deliveries before starting the app. Use the same signing key and fixture tokens.
+
+```sh
+export FEED_MODE=write BENCH_DB=benchmark_write
+export RUN_DIR=benchmark/output/conformance-write
+createdb --maintenance-db="$DATABASE_URL" "$BENCH_DB"
+export DATABASE_URL="postgres://benchmark:$POSTGRES_PASSWORD@127.0.0.1:5432/$BENCH_DB"
+benchmark/restore.sh
+docker compose up -d --force-recreate app
+python3 benchmark/conformance.py | tee "$RUN_DIR/conformance.log"
+```
+
+## Reproduce the benchmark
+
+1. Generate one reference fixture and snapshot. Run conformance with each mode on a disposable restoration and retain its output. Use fresh databases for each measured repeat. Restore with `benchmark/restore.sh`, which validates the snapshot checksum, updates planner statistics, and records feed rebuild time and storage before the workload.
+2. Run k6 1.8.3 on separate compute. Verify that it can generate the highest planned rate without exhausting CPU, network bandwidth, or VUs. Set `APP_BIND` and `APP_URL` to the benchmark endpoint reachable by the load host. Laravel checks the host against `APP_URL`. Copy the fixture manifest, follower ID lists, and pre-issued token file to the load host. Refresh tokens between runs because they expire after one hour.
+3. Capture mixed-workload cursors once from the unmodified reference snapshot with `python3 benchmark/prepare-pages.py > pages.json`. Reuse that file in both feed modes. The schedule has 32% timeline, 21% post detail, 8% profile, 18% other list reads, and 21% writes. Lists use first pages 80% of the time and sample prepared second and third pages 15% and 5% of the time where available. First pages use the default size of 20 and prepared pages use 4. Fixture records reserved for deletions use distinct IDs per phase.
+4. Test offered rates of 100, 250, 500, 1,000, 2,500, and 5,000 RPS. Use three repeats per workload and rate, alternating the starting mode on each repeat. Warm for 120 seconds and measure for 600 seconds. Include at least 1,000 successful samples per operation for a credible P99. Use a longer window for an insufficient operation and match that window across modes. The mixed scenario issues one request per iteration. The high- and low-follower scenarios issue one publish per 100 offered requests with the remainder assigned to timelines of the author’s seeded followers. The login scenario exercises verification and signing by itself. Contention concentrates edge writes on shared keys, while conformance checks concurrent delete and repost sequences.
+5. On the application host, after warm-up and immediately before measurement, run `benchmark/db-metrics.sh before`. During measurement, save `benchmark/resource-samples.sh > "$RUN_DIR/resources.csv"`. After k6 drains in-flight work, run `benchmark/db-metrics.sh after`. WAL position deltas are cluster-wide, so keep the PostgreSQL instance dedicated to the run. The statement CSV records executed SQL. For representative plans, run the following after the measured window, with `write_feed=1` for write mode.
+
+   ```sh
+   psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 -v viewer=2 -v write_feed=0 \
+       -f benchmark/diagnostic-plans.sql > "$RUN_DIR/plans.txt"
+   ```
+
+6. Copy the matching conformance log to `"$RUN_DIR/conformance.log"` and run `benchmark/check-state.sh`. In write mode, it compares all materialized deliveries with the source graph. Save `run.json` in the same directory with the mode and repeat number, for example `{"mode":"read","repeat":1}`. Record the host and OCI image digests, Docker resource limits, k6 host capacity, and run order with the matrix.
+
+On the k6 host, point `FIXTURE_DIR` and `PAGES_FILE` at absolute paths that k6 can read. The summary is written to stdout by default. With a Docker k6 runner, mount the scripts, inputs, and results paths and set the environment variables to paths inside the container.
+
+```sh
+export BASE_URL=http://benchmark-host:8000
+export FIXTURE_DIR=/path/to/fixture
+export PAGES_FILE=/path/to/pages.json
+export WORKLOAD=mixed RATE=100 WORKLOAD_SEED=20261202
+
+PHASE=warm DURATION_SECONDS=120 k6 run --quiet benchmark/scenarios.js > "$RUN_DIR/warm.json"
+# Capture the database starting point and start resource sampling.
+DURATION_SECONDS=600 k6 run --quiet --out "json=$RUN_DIR/k6-points.json.gz" \
+    benchmark/scenarios.js > "$RUN_DIR/k6.json"
+```
+
+k6 can exit with a threshold failure and still write the summary. Preserve those runs. For matched diagnostic runs set `BENCH_DIAGNOSTICS=1` on both the app and k6. Diagnostics collect Laravel query listener events per request, estimate pool acquisition overhead as total transaction-start time minus the reported `BEGIN` time, and count the rows inserted by post fan-out. The estimate includes local transaction setup overhead. Use PostgreSQL statement stats and the representative plans to compare SQL work before assigning a bottleneck. The report groups diagnostic runs separately from the primary runs.
+
+```sh
+python3 benchmark/report.py benchmark/output/matrix > benchmark/output/matrix/report.md
+```
+
+The report lists the highest tested rate for which every repeat meets the per-operation targets, unexpected failures stay below 0.1%, correctness passes, and k6 drops zero iterations. It also flags the first failed rate and any operation with insufficient P99 samples.
+
+[Local verification results](benchmark/results/README.md) include the generated reference fixture manifest, correctness checks, and k6 smoke summaries.

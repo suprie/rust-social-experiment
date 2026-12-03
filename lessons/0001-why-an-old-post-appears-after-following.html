@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Why an old post appears after following</title>
+    <link rel="stylesheet" href="../assets/lesson.css">
+    <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+    <header>
+        <nav><a href="../reference/feed-visibility.html">Feed visibility reference</a></nav>
+        <p class="metadata">Ngecap feed design · 4 minutes</p>
+        <h1>Why an old post appears after following</h1>
+        <p>By the end, you’ll be able to predict what a new follower sees and point to the code that makes it happen in each feed mode.</p>
+    </header>
+
+    <section aria-labelledby="walkthrough">
+        <h2 id="walkthrough">One post, one new follower</h2>
+        <div class="stage">
+            <span class="stage-title">Maya publishes post 42. Ari follows Maya later.</span>
+            <p>Before the follow, Ari’s timeline excludes post 42. After the follow commits, that same post is eligible for Ari’s timeline. Assume it fits on the requested page.</p>
+        </div>
+        <table>
+            <caption>What makes post 42 eligible?</caption>
+            <thead><tr><th scope="col">Feed mode</th><th scope="col">How the code finds the post</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">On read</th><td><code>posts()</code> uses Ari’s current followees to find their posts. Once Maya is among those followees, the query can find post 42 in <code>posts</code>.</td></tr>
+                <tr><th scope="row">On write</th><td><code>change_follow()</code> backfills a delivery for Ari when the new edge is inserted. <code>delivered_posts()</code> finds that delivery by Ari’s recipient ID, then loads post 42.</td></tr>
+            </tbody>
+        </table>
+        <p>A delivery row links a recipient to an existing post. Both modes load author and engagement fields through <code>post_responses()</code>. Both modes implement the current-follow visibility rule.</p>
+        <p><a href="../src/store.rs">Inspect the feed functions in <code>src/store.rs</code></a>.</p>
+    </section>
+
+    <section aria-labelledby="practice">
+        <h2 id="practice">Predict the next read</h2>
+        <form data-quiz>
+            <fieldset>
+                <legend>Which operation adds Ari’s delivery for post 42 in write mode?</legend>
+                <label><input type="radio" name="backfill" required data-feedback="Publishing creates deliveries for existing followers. Ari follows after that write."> Maya publishes her original post.</label>
+                <label><input type="radio" name="backfill" data-feedback="Correct. change_follow() backfills existing posts in the same transaction that inserts the edge."> Ari follows Maya after publication.</label>
+                <label><input type="radio" name="backfill" data-feedback="The timeline reads deliveries already stored for Ari. Look at change_follow() for the insert."> Ari opens his timeline later.</label>
+                <button type="submit">Check answer</button>
+                <output aria-live="polite"></output>
+            </fieldset>
+        </form>
+
+        <form data-quiz>
+            <fieldset>
+                <legend>Ari unfollows Maya. What happens to post 42 in write mode?</legend>
+                <label><input type="radio" name="unfollow" required data-feedback="That would remove Maya’s post for everyone. The unfollow targets Ari’s deliveries from Maya."> Delete the original post itself.</label>
+                <label><input type="radio" name="unfollow" data-feedback="Ari’s timeline selects deliveries by recipient, so leaving the row would keep the post eligible."> Keep the delivery row unchanged.</label>
+                <label><input type="radio" name="unfollow" data-feedback="Correct. change_follow() deletes deliveries scoped to Ari as recipient and Maya as author."> Remove the recipient’s delivery row.</label>
+                <button type="submit">Check answer</button>
+                <output aria-live="polite"></output>
+            </fieldset>
+        </form>
+        <noscript><p>Answers are available in the <a href="../reference/feed-visibility.html">feed visibility reference</a>.</p></noscript>
+    </section>
+
+    <footer>
+        <p>Try recalling the two paths tomorrow from just the words <em>late follow</em>. Ask me a follow-up if you want to walk through a publish and a follow that arrive together.</p>
+        <p>For the locking mechanism behind that race, read <a href="https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS">PostgreSQL’s guide to advisory locks</a>.</p>
+    </footer>
+</main>
+</body>
+</html>

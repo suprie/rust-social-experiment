@@ -1,0 +1,12 @@
+{
+  "followers": 10000,
+  "published_delivery_rows": 10001,
+  "after_post_delete": 0,
+  "passed": [
+    "author visibility",
+    "first and last follower visibility",
+    "unfollow removal",
+    "refollow backfill",
+    "cascade deletion"
+  ]
+}
