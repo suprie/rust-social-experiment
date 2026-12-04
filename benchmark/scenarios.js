@@ -3,7 +3,8 @@ import exec from 'k6/execution';
 import { SharedArray } from 'k6/data';
 import { Counter, Rate, Trend } from 'k6/metrics';
 
-const base = (__ENV.BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '') + '/v1';
+const apiUrl = (__ENV.BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+const base = apiUrl.endsWith('/v1') ? apiUrl : apiUrl + '/v1';
 const fixture = __ENV.FIXTURE_DIR || './output/fixture';
 const workload = __ENV.WORKLOAD || 'mixed';
 const phase = __ENV.PHASE || 'measure';
@@ -11,9 +12,9 @@ const rate = Number(__ENV.RATE || 100);
 const seconds = Number(__ENV.DURATION_SECONDS || 600);
 const seed = Number(__ENV.WORKLOAD_SEED || 20261202);
 const diagnostics = __ENV.BENCH_DIAGNOSTICS === '1';
-const manifest = JSON.parse(open(fixture + '/manifest.json'));
+const manifest = workload === 'timeline' ? null : JSON.parse(open(fixture + '/manifest.json'));
 const preparedPages = __ENV.PAGES_FILE ? JSON.parse(open(__ENV.PAGES_FILE)) : null;
-const tokens = new SharedArray('pre-issued tokens', () => workload === 'login'
+const tokens = new SharedArray('pre-issued tokens', () => ['login', 'timeline'].includes(workload)
     ? [] : open(fixture + '/tokens.txt').trim().split('\n'));
 const followerIds = new SharedArray('publish scenario followers', () => {
     if (!['high', 'low'].includes(workload)) return [];
@@ -38,10 +39,11 @@ let operations;
 switch (workload) {
     case 'mixed': operations = mix.map(([op]) => op); break;
     case 'login': operations = ['login']; break;
+    case 'timeline': operations = ['getTimeline']; break;
     case 'contention': operations = contention; break;
     case 'high':
     case 'low': operations = ['getTimeline', 'createPost']; break;
-    default: throw new Error('WORKLOAD must be mixed, login, contention, high, or low');
+    default: throw new Error('WORKLOAD must be mixed, login, timeline, contention, high, or low');
 }
 
 const failures = new Rate('unexpected_failure');
@@ -118,9 +120,9 @@ function listPath(op, target, post) {
     }[op];
 }
 
-function call(op, method, path, actor, body = null, keepBody = false) {
+function call(op, method, path, token, body = null, keepBody = false) {
     const headers = body === null ? {} : { 'Content-Type': 'application/json' };
-    if (actor) headers.Authorization = 'Bearer ' + tokens[actor - 1];
+    if (token) headers.Authorization = 'Bearer ' + token;
     const status = statuses[op] || 200;
     return http.request(method, base + path, body === null ? null : JSON.stringify(body), {
         headers, tags: { name: op }, redirects: 0, responseType: keepBody ? 'text' : 'none',
@@ -128,8 +130,8 @@ function call(op, method, path, actor, body = null, keepBody = false) {
     });
 }
 
-function measured(op, method, path, actor, body = null) {
-    const response = call(op, method, path, actor, body);
+function measured(op, method, path, actor, body = null, token = tokens[actor - 1]) {
+    const response = call(op, method, path, token, body);
     requests.add(1);
     const success = response.status === (statuses[op] || 200);
     failures.add(!success);
@@ -145,6 +147,16 @@ function measured(op, method, path, actor, body = null) {
 }
 
 export function setup() {
+    if (workload === 'timeline') {
+        const response = call('login', 'POST', '/auth/login', null,
+            { username: 'user_1', password: 'ngecap-fixture-password' }, true);
+        if (response.status !== 200) {
+            throw new Error(`Fixture login failed at ${base}/auth/login (HTTP ${response.status}). Check the URL and seed the benchmark fixture on the target.`);
+        }
+        const token = response.json('access_token');
+        if (typeof token !== 'string' || !token) throw new Error('Fixture login response is missing access_token');
+        return { token };
+    }
     if (workload !== 'mixed') return {};
     if (preparedPages) return preparedPages;
     const pages = {};
@@ -156,7 +168,7 @@ export function setup() {
             const path = listPath(op, resource, firstPost(actor) + manifest.posts_per_user - 1);
             let url = path + '?limit=4';
             for (let depth = 0; depth < 2; depth++) {
-                const response = call(op, 'GET', url, actor, null, true);
+                const response = call(op, 'GET', url, tokens[actor - 1], null, true);
                 if (response.status !== 200) throw new Error('Cursor setup failed for ' + op + ': ' + response.status);
                 const cursor = response.json('next_cursor');
                 if (!cursor) break;
@@ -169,6 +181,10 @@ export function setup() {
 }
 
 export function traffic(pages) {
+    if (workload === 'timeline') {
+        measured('getTimeline', 'GET', '/timeline', null, null, pages.token);
+        return;
+    }
     const iteration = exec.scenario.iterationInTest;
     const actor = random(iteration, 0x421) % manifest.users + 1;
     if (workload === 'login') {

@@ -6,6 +6,33 @@ Set `FEED_MODE=read` for the baseline. It queries posts by the viewer and their 
 
 The PRD’s Laravel Rust + SQLx and Axum + SQLx comparators and the follow-up’s SQLx-to-SQLx experiment are separate from this implementation.
 
+## Test a running API with k6
+
+With k6 installed, pass the URL of an API seeded with the benchmark fixture.
+
+```sh
+benchmark/k6.sh http://127.0.0.1:8000
+```
+
+The test signs in once as `user_1`, then sends timeline reads at 20 requests per second for five seconds. It prints the path to `k6.json` under `benchmark/output/`. The URL can include the `/v1` suffix.
+
+## Run a local k6 smoke test
+
+Install k6, Docker Compose, the PostgreSQL 18.6 client tools, Python 3.11 or later, and Rust through `rustup`. Start Docker, then run from the repository root.
+
+```sh
+benchmark/k6.sh
+```
+
+The command builds the API, starts PostgreSQL in a fresh Compose project, seeds 200 accounts, and runs five seconds of mixed traffic at 20 RPS. It stops the API and removes the database at exit. The printed results directory under `benchmark/output/` keeps `k6.json`, `setup.log`, and `api.log`.
+
+```sh
+FEED_MODE=write benchmark/k6.sh
+WORKLOAD=login benchmark/k6.sh
+```
+
+Set `SMOKE_PORT` if port 18000 is in use. Run `benchmark/k6.sh --help` for the workload, rate, duration, and results options.
+
 ## Start the API locally
 
 Install Docker Compose, PostgreSQL 18.6 client tools, Python 3.11 or later, and Rust through `rustup`. The package pins Rust 1.99.0 and Laravel Rust 0.1.5. The Compose services use PostgreSQL 18.6 and give the app 1 vCPU and 2 GiB and PostgreSQL 2 vCPU and 4 GiB. Give the Docker host enough capacity to enforce those budgets. Local functional checks can use a smaller host.
@@ -58,21 +85,21 @@ python3 benchmark/conformance.py | tee "$RUN_DIR/conformance.log"
 
 6. Copy the matching conformance log to `"$RUN_DIR/conformance.log"` and run `benchmark/check-state.sh`. In write mode, it compares all materialized deliveries with the source graph. Save `run.json` in the same directory with the mode and repeat number, for example `{"mode":"read","repeat":1}`. Record the host and OCI image digests, Docker resource limits, k6 host capacity, and run order with the matrix.
 
-On the k6 host, point `FIXTURE_DIR` and `PAGES_FILE` at absolute paths that k6 can read. The summary is written to stdout by default. With a Docker k6 runner, mount the scripts, inputs, and results paths and set the environment variables to paths inside the container.
+On the k6 host, point `FIXTURE_DIR` and `PAGES_FILE` at the copied inputs. Use the same `RUN_DIR` for warm-up and measurement. If the app and k6 run on separate hosts, copy the artifacts into one results directory before reporting.
 
 ```sh
 export BASE_URL=http://benchmark-host:8000
 export FIXTURE_DIR=/path/to/fixture
 export PAGES_FILE=/path/to/pages.json
 export WORKLOAD=mixed RATE=100 WORKLOAD_SEED=20261202
+export RUN_DIR=benchmark/output/matrix/read-mixed-100-1
 
-PHASE=warm DURATION_SECONDS=120 k6 run --quiet benchmark/scenarios.js > "$RUN_DIR/warm.json"
+benchmark/k6.sh warm
 # Capture the database starting point and start resource sampling.
-DURATION_SECONDS=600 k6 run --quiet --out "json=$RUN_DIR/k6-points.json.gz" \
-    benchmark/scenarios.js > "$RUN_DIR/k6.json"
+benchmark/k6.sh measure
 ```
 
-k6 can exit with a threshold failure and still write the summary. Preserve those runs. For matched diagnostic runs set `BENCH_DIAGNOSTICS=1` on both the app and k6. Diagnostics collect Laravel query listener events per request, estimate pool acquisition overhead as total transaction-start time minus the reported `BEGIN` time, and count the rows inserted by post fan-out. The estimate includes local transaction setup overhead. Use PostgreSQL statement stats and the representative plans to compare SQL work before assigning a bottleneck. The report groups diagnostic runs separately from the primary runs.
+Warm-up saves `warm.json`. Measurement saves `k6.json` and `k6-points.json.gz`. The command returns the k6 exit status and keeps the artifacts if a threshold fails. For matched diagnostic runs set `BENCH_DIAGNOSTICS=1` on both the app and k6. Diagnostics collect Laravel query listener events per request, estimate pool acquisition overhead as total transaction-start time minus the reported `BEGIN` time, and count the rows inserted by post fan-out. The estimate includes local transaction setup overhead. Use PostgreSQL statement stats and the representative plans to compare SQL work before assigning a bottleneck. The report groups diagnostic runs separately from the primary runs.
 
 ```sh
 python3 benchmark/report.py benchmark/output/matrix > benchmark/output/matrix/report.md
