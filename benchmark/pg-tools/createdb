@@ -1,0 +1,2 @@
+#!/bin/sh
+exec docker compose exec -T --user "$(id -u):$(id -g)" --workdir "$PWD" db createdb "$@"

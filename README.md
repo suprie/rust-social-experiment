@@ -35,13 +35,14 @@ Set `SMOKE_PORT` if port 18000 is in use. Run `benchmark/k6.sh --help` for the w
 
 ## Start the API locally
 
-Install Docker Compose, PostgreSQL 18.6 client tools, Python 3.11 or later, and Rust through `rustup`. The package pins Rust 1.99.0 and Laravel Rust 0.1.5. The Compose services use PostgreSQL 18.6 and give the app 1 vCPU and 2 GiB and PostgreSQL 2 vCPU and 4 GiB. Give the Docker host enough capacity to enforce those budgets. Local functional checks can use a smaller host.
+Install Docker Compose, Python 3.11 or later, and Rust through `rustup`. PostgreSQL and its client tools run in the Compose database container. The package pins Rust 1.99.0 and Laravel Rust 0.1.5. The Compose services use PostgreSQL 18.6 and give the app 1 vCPU and 2 GiB and PostgreSQL 2 vCPU and 4 GiB. Give the Docker host enough capacity to enforce those budgets. Local functional checks can use a smaller host.
 
 ```sh
 export POSTGRES_PASSWORD=$(openssl rand -hex 12)
 export NGE_CAP_TOKEN_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
 export DATABASE_URL="postgres://benchmark:$POSTGRES_PASSWORD@127.0.0.1:5432/benchmark"
 export APP_URL=http://127.0.0.1:8000
+export PATH="$PWD/benchmark/pg-tools:$PATH"
 
 docker compose up -d --wait db
 cargo build --release --locked
@@ -50,7 +51,11 @@ benchmark/prepare-tokens.sh
 docker compose up -d --build app
 ```
 
+Run these commands from the repository root. The client wrappers use the running `db` container and access files in the repository through its bind mount. Keep `DATABASE_URL` pointed at `127.0.0.1:5432` for these commands; that address is resolved inside the database container.
+
 Use a new empty database for fixture generation. `FIXTURE_SIZE=smoke` gives a 200-account fixture. Omit the setting for the reference fixture of 100,000 accounts, 1 million posts, 5 million follows, 10 million likes, and 2 million comments. The reference celebrity is user `1` with exactly 10,000 followers. The manifest records actual counts, degree and engagement percentiles, a low-follower author, the generator seed, and the SHA-256 of the database dump. All accounts share the synthetic password `ngecap-fixture-password` and its fixture Argon2id hash. The API uses a separate dummy hash at the same cost for unknown usernames and permits up to eight simultaneous password verifications.
+
+To create a separate reference database, generate its fixture and tokens, and restart the app against it, run `benchmark/setup-reference.sh` after the setup above. It requires the existing `DATABASE_URL`, `POSTGRES_PASSWORD`, and `NGE_CAP_TOKEN_KEY`. Set `BENCH_DB` to choose an unused database name and `FIXTURE_DIR` to choose a new output directory. Apply the printed exports in your shell before running benchmarks. If setup fails after creating the database, choose a new database name and output directory for a retry.
 
 Use a disposable database for conformance because the suite exercises writes. Set `BASE_URL` to the app address when it differs from the default.
 
