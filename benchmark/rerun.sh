@@ -85,17 +85,22 @@ reset_db() {
 wait_for_app() {
     local url=$1
     for _ in $(seq 1 60); do
-        if curl -fsS -o /dev/null -w '%{http_code}' "$url/v1/timeline" 2>/dev/null | grep -qE '^(200|401)$'; then
+        local code
+        code=$(curl -s -o /dev/null -w '%{http_code}' "$url/v1/timeline" || true)
+        if [[ "$code" == "200" || "$code" == "401" ]]; then
             return 0
         fi
         sleep 0.5
     done
     echo "App at $url did not become ready in time" >&2
+    docker compose logs --tail=30 app >&2 || true
     return 1
 }
 
 echo "==> Starting PostgreSQL container..."
 docker compose up -d --wait db
+docker compose exec -T db psql -U benchmark -d postgres -v ON_ERROR_STOP=1 \
+    -c "ALTER USER benchmark WITH PASSWORD '$POSTGRES_PASSWORD';" >/dev/null
 
 # Ensure fixture exists (build first selected variant locally if needed for token/hash generation).
 if [[ ! -s "$FIXTURE_DIR/manifest.json" || ! -s "$FIXTURE_DIR/snapshot.dump" ]]; then
@@ -115,15 +120,24 @@ fi
 pages_file="$FIXTURE_DIR/pages.json"
 if [[ ! -s "$pages_file" ]]; then
     echo "==> Preparing cursor pages ($pages_file)..."
+    first_variant=${variants[0]}
+    APP_VARIANT="$first_variant"
+    export APP_VARIANT
+    (cd "$first_variant" && cargo build --release --locked)
+    APP_VARIANT="$first_variant" benchmark/prepare-tokens.sh
+    docker compose build app
     pages_db="pages_seed"
     reset_db "$pages_db"
     DATABASE_URL="postgres://benchmark:$POSTGRES_PASSWORD@127.0.0.1:5432/$pages_db" \
         RUN_DIR="$FIXTURE_DIR/.pages-tmp" \
         FEED_MODE=read \
         benchmark/restore.sh
-    DATABASE_URL="postgres://benchmark:$POSTGRES_PASSWORD@127.0.0.1:5432/$pages_db" \
-        python3 benchmark/prepare-pages.py >"$pages_file"
+    BENCH_DB="$pages_db" FEED_MODE=read docker compose up -d --force-recreate app
+    wait_for_app "$APP_URL"
+    BASE_URL="$APP_URL" python3 benchmark/prepare-pages.py >"$pages_file.tmp"
+    mv "$pages_file.tmp" "$pages_file"
     rm -rf "$FIXTURE_DIR/.pages-tmp"
+    docker compose stop app >/dev/null
     psql -X --dbname="$maint_db_url" -v ON_ERROR_STOP=1 \
         -c "DROP DATABASE IF EXISTS \"$pages_db\" WITH (FORCE);" >/dev/null
 fi
