@@ -25,7 +25,7 @@ services:
       interval: 2s
       retries: 30
   app:
-    build: .
+    build: ${APP_VARIANT:-./laravel-orm}
     cpus: 1
     mem_limit: 2g
     depends_on:

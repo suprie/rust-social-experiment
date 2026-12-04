@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Feed visibility reference</title>
+    <link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+    <header>
+        <nav><a href="../lessons/0001-why-an-old-post-appears-after-following.html">Back to the lesson</a></nav>
+        <h1>Feed visibility</h1>
+        <p>A viewer’s timeline includes their own posts and posts by people they currently follow. Pagination applies after visibility is determined.</p>
+    </header>
+    <table>
+        <caption>Feed state after each operation commits</caption>
+        <thead><tr><th scope="col">Operation</th><th scope="col">Fan-out on read</th><th scope="col">Fan-out on write</th></tr></thead>
+        <tbody>
+            <tr><th scope="row">Read timeline</th><td>Find posts by the viewer and their current followees.</td><td>Page through the viewer’s delivery rows and load the corresponding posts.</td></tr>
+            <tr><th scope="row">Publish</th><td>Insert one post.</td><td>Insert one post plus one delivery per current follower and one for the author.</td></tr>
+            <tr><th scope="row">Follow</th><td>Add a follow edge. Older posts become eligible on the next read.</td><td>Add a follow edge and backfill deliveries for the author’s existing posts.</td></tr>
+            <tr><th scope="row">Unfollow</th><td>Remove the edge. The next read excludes the author’s posts.</td><td>Remove the edge and the recipient’s deliveries from that author.</td></tr>
+            <tr><th scope="row">Delete post</th><td>Delete the post.</td><td>Delete the post. PostgreSQL cascades to its deliveries.</td></tr>
+        </tbody>
+    </table>
+    <h2>Where to read the code</h2>
+    <ul>
+        <li><a href="../src/api.rs"><code>api.rs</code></a> routes <code>GET /v1/timeline</code> to <code>store::posts</code> inside a read-only repeatable-read transaction.</li>
+        <li><a href="../src/store.rs"><code>store.rs</code></a> contains <code>posts</code>, <code>delivered_posts</code>, <code>change_follow</code>, and <code>create_post</code>.</li>
+        <li><a href="../benchmark/feed.sql"><code>feed.sql</code></a> gives each <code>(recipient_id, post_id)</code> pair a unique primary key and adds the timeline index.</li>
+        <li><a href="../benchmark/conformance.py"><code>conformance.py</code></a> verifies the visibility rule and overlapping publish and follow changes.</li>
+    </ul>
+</main>
+</body>
+</html>

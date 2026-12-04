@@ -124,8 +124,9 @@ except (OSError, OverflowError, ValueError):
 PY
 if [[ -z "${APP_BIN:-}" ]]; then
     command -v cargo >/dev/null || fail "Install Rust through rustup or set APP_BIN to the built API."
-    cargo build --release --locked --target-dir target
-    export APP_BIN=target/release/ngecap-benchmark
+    variant=${APP_VARIANT:-laravel-orm}
+    (cd "$variant" && cargo build --release --locked)
+    export APP_BIN="$variant/target/release/ngecap-benchmark"
 fi
 [[ -x "$APP_BIN" ]] || fail "APP_BIN is not executable at $APP_BIN."
 

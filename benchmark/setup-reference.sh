@@ -11,8 +11,8 @@ export BENCH_DB=${BENCH_DB:-benchmark_reference}
 export FIXTURE_DIR=${FIXTURE_DIR:-benchmark/output/$BENCH_DB}
 export OUTPUT_DIR="$FIXTURE_DIR"
 
-app=${APP_BIN:-target/release/ngecap-benchmark}
-[[ -x "$app" ]] || { echo "Missing executable $app. Run cargo build --release --locked first." >&2; exit 1; }
+app=${APP_BIN:-${APP_VARIANT:-laravel-orm}/target/release/ngecap-benchmark}
+[[ -x "$app" ]] || { echo "Missing executable $app. Build the selected app first." >&2; exit 1; }
 if [[ -e "$FIXTURE_DIR" ]]; then
     echo "Fixture output already exists: $FIXTURE_DIR. Choose a new FIXTURE_DIR." >&2
     exit 1

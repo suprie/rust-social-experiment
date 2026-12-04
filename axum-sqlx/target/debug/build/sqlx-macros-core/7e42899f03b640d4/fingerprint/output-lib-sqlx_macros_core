@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["dotenvy","either","hex","serde","serde_json","sha2","url"]}

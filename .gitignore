@@ -1,4 +1,4 @@
 /target/
-/.env
 /benchmark/output/
+/.env
 __pycache__/

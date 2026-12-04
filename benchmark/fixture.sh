@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 : "${DATABASE_URL:?Set DATABASE_URL to a new empty benchmark database}"
 output=${OUTPUT_DIR:-benchmark/output/fixture}
 mkdir -p "$output"
-app=${APP_BIN:-target/release/ngecap-benchmark}
+app=${APP_BIN:-${APP_VARIANT:-laravel-orm}/target/release/ngecap-benchmark}
 case "${FIXTURE_SIZE:-reference}" in
     reference) fixture=(users=100000 posts_per_user=10 celebrity_followers=10000 hot_users=1000 regular_degree=49 extra_edges=90000 likes_ordinary=2 likes_hot=82 comments_ordinary=1 comments_hot=11) ;;
     smoke) fixture=(users=200 posts_per_user=10 celebrity_followers=40 hot_users=20 regular_degree=9 extra_edges=100 likes_ordinary=1 likes_hot=41 comments_ordinary=1 comments_hot=11) ;;
