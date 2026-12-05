@@ -1,0 +1,11 @@
+[package]
+name = "result-compare"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop app to load and compare benchmark result JSON files"
+
+[dependencies]
+iced = { version = "0.13", features = ["canvas", "tokio"] }
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,4 +1,5 @@
 /target/
 /benchmark/output/
 /.env
+/axum-sqlx/target/**
 __pycache__/
