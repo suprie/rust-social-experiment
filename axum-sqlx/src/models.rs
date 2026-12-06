@@ -39,16 +39,23 @@ pub struct Post {
     pub created_at: OffsetDateTime,
 }
 
+#[derive(Default)]
+pub struct PostEngagement {
+    pub likes_count: u64,
+    pub comments_count: u64,
+    pub viewer_has_liked: bool,
+}
+
 impl Post {
-    pub fn response(&self, author: &User, likes: u64, comments: u64, liked: bool) -> Value {
+    pub fn response(&self, author: &User, engagement: PostEngagement) -> Value {
         json!({
             "id": self.id.to_string(),
             "author": author.summary(),
             "body": self.body,
             "created_at": timestamp(self.created_at),
-            "likes_count": likes,
-            "comments_count": comments,
-            "viewer_has_liked": liked,
+            "likes_count": engagement.likes_count,
+            "comments_count": engagement.comments_count,
+            "viewer_has_liked": engagement.viewer_has_liked,
         })
     }
 }

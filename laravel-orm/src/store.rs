@@ -3,17 +3,33 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
-use laravel::db::{self, col, values};
-use laravel::model::create;
+use laravel::db;
+use laravel::model;
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, Page, Result};
-use crate::models::{Comment, Post, User, timestamp};
+use crate::models::{self, Comment, Post, PostEngagement, User};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
     Read,
     Write,
+}
+
+pub enum TransactionMode {
+    ReadOnlySnapshot,
+    ReadWrite,
+}
+
+pub enum FollowList {
+    Followers,
+    Following,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipChange {
+    Add,
+    Remove,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -48,14 +64,14 @@ pub fn install_diagnostics() {
 }
 
 pub async fn transaction<T>(
-    read_only: bool,
+    mode: TransactionMode,
     operation: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<T> {
     let start = Instant::now();
     let mut tx = db::begin().await?;
     let elapsed = start.elapsed();
     record(|stats| stats.pool_wait_estimate = elapsed.saturating_sub(stats.begin_duration));
-    if read_only {
+    if matches!(mode, TransactionMode::ReadOnlySnapshot) {
         tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .statement()
             .await?;
@@ -118,7 +134,7 @@ async fn authors(ids: impl Iterator<Item = i64>) -> Result<HashMap<i64, User>> {
 async fn counts(table: &str, ids: &[i64]) -> Result<HashMap<i64, u64>> {
     let rows = db::table(table)
         .select(("post_id", db::raw!("count(*)").alias("total")))
-        .filter(col("post_id").is_in(ids))
+        .filter(db::col("post_id").is_in(ids))
         .group_by(["post_id"])
         .get::<CountRow>()
         .await?;
@@ -137,7 +153,7 @@ async fn post_responses(posts: Vec<Post>, viewer: i64) -> Result<Vec<Value>> {
     let likes = counts("likes", &ids).await?;
     let comments = counts("comments", &ids).await?;
     let liked: HashSet<i64> = db::table("likes")
-        .filter(col("user_id").eq(viewer) & col("post_id").is_in(&ids))
+        .filter(db::col("user_id").eq(viewer) & db::col("post_id").is_in(&ids))
         .pluck("post_id")
         .await?
         .into_iter()
@@ -148,9 +164,11 @@ async fn post_responses(posts: Vec<Post>, viewer: i64) -> Result<Vec<Value>> {
             let author = people.get(&post.author_id).ok_or(ApiError::Internal)?;
             Ok(post.response(
                 author,
-                likes.get(&post.id).copied().unwrap_or(0),
-                comments.get(&post.id).copied().unwrap_or(0),
-                liked.contains(&post.id),
+                PostEngagement {
+                    likes_count: likes.get(&post.id).copied().unwrap_or(0),
+                    comments_count: comments.get(&post.id).copied().unwrap_or(0),
+                    viewer_has_liked: liked.contains(&post.id),
+                },
             ))
         })
         .collect()
@@ -179,11 +197,11 @@ pub async fn posts(page: Page, viewer: i64, author: Option<i64>, feed: Feed) -> 
     } else {
         let following = db::table("follows")
             .select(["followee_id"])
-            .filter(col("follower_id").eq(viewer));
+            .filter(db::col("follower_id").eq(viewer));
         let own = db::table("users")
             .select(["id"])
-            .filter(col("id").eq(viewer));
-        query = query.filter(col("posts.author_id").is_in(db::union_all([own, following])));
+            .filter(db::col("id").eq(viewer));
+        query = query.filter(db::col("posts.author_id").is_in(db::union_all([own, following])));
     }
     if let Some((time, id)) = page.after {
         query = query.filter(db::raw!("(posts.created_at, posts.id) < ({time}, {id})"));
@@ -201,13 +219,13 @@ pub async fn posts(page: Page, viewer: i64, author: Option<i64>, feed: Feed) -> 
 async fn delivered_posts(page: Page, viewer: i64) -> Result<Value> {
     let mut query = db::table("feed_deliveries")
         .select(["post_id", "created_at"])
-        .filter(col("recipient_id").eq(viewer));
+        .filter(db::col("recipient_id").eq(viewer));
     if let Some((time, id)) = page.after {
         query = query.filter(db::raw!("(created_at, post_id) < ({time}, {id})"));
     }
     let mut deliveries = query
-        .order_by(col("created_at").desc())
-        .order_by(col("post_id").desc())
+        .order_by(db::col("created_at").desc())
+        .order_by(db::col("post_id").desc())
         .limit(page.fetch())
         .get::<DeliveryRow>()
         .await?;
@@ -226,27 +244,25 @@ async fn delivered_posts(page: Page, viewer: i64) -> Result<Value> {
     Ok(json!({"items": post_responses(posts, viewer).await?, "next_cursor": cursor}))
 }
 
-pub async fn follows(page: Page, user_id: i64, followers: bool) -> Result<Value> {
+pub async fn follows(page: Page, user_id: i64, list: FollowList) -> Result<Value> {
     user(user_id).await?;
-    let (subject, peer) = if followers {
-        ("followee_id", "follower_id")
-    } else {
-        ("follower_id", "followee_id")
+    let (subject, peer) = match list {
+        FollowList::Followers => ("followee_id", "follower_id"),
+        FollowList::Following => ("follower_id", "followee_id"),
     };
     let mut query = db::table("follows")
-        .select(("created_at", col(peer).alias("peer_id")))
-        .filter(col(subject).eq(user_id));
+        .select(("created_at", db::col(peer).alias("peer_id")))
+        .filter(db::col(subject).eq(user_id));
     if let Some((time, id)) = page.after {
-        let predicate = if followers {
-            db::raw!("(created_at, follower_id) < ({time}, {id})")
-        } else {
-            db::raw!("(created_at, followee_id) < ({time}, {id})")
+        let predicate = match list {
+            FollowList::Followers => db::raw!("(created_at, follower_id) < ({time}, {id})"),
+            FollowList::Following => db::raw!("(created_at, followee_id) < ({time}, {id})"),
         };
         query = query.filter(predicate);
     }
     let mut rows = query
-        .order_by(col("created_at").desc())
-        .order_by(col(peer).desc())
+        .order_by(db::col("created_at").desc())
+        .order_by(db::col(peer).desc())
         .limit(page.fetch())
         .get::<FollowRow>()
         .await?;
@@ -256,7 +272,7 @@ pub async fn follows(page: Page, user_id: i64, followers: bool) -> Result<Value>
         .into_iter()
         .map(|row| {
             let user = people.get(&row.peer_id).ok_or(ApiError::Internal)?;
-            Ok(json!({"user": user.summary(), "followed_at": timestamp(row.created_at)}))
+            Ok(json!({"user": user.summary(), "followed_at": models::timestamp(row.created_at)}))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items": items, "next_cursor": cursor}))
@@ -310,8 +326,13 @@ async fn lock_author(feed: Feed, author: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn change_follow(feed: Feed, viewer: i64, target: i64, follow: bool) -> Result<()> {
-    if follow && viewer == target {
+pub async fn change_follow(
+    feed: Feed,
+    viewer: i64,
+    target: i64,
+    change: RelationshipChange,
+) -> Result<()> {
+    if change == RelationshipChange::Add && viewer == target {
         return Err(ApiError::SelfFollow);
     }
     lock_author(feed, target).await?;
@@ -322,9 +343,9 @@ pub async fn change_follow(feed: Feed, viewer: i64, target: i64, follow: bool) -
         .await?
         .ok_or(ApiError::NotFound)?;
     let edges = db::table("follows");
-    if follow {
+    if change == RelationshipChange::Add {
         let inserted = edges
-            .insert_or_ignore(values! { follower_id: viewer, followee_id: target })
+            .insert_or_ignore(db::values! { follower_id: viewer, followee_id: target })
             .await?;
         if feed == Feed::Write && inserted > 0 {
             let posts = db::table("posts")
@@ -334,7 +355,7 @@ pub async fn change_follow(feed: Feed, viewer: i64, target: i64, follow: bool) -
                     "author_id",
                     "created_at",
                 ))
-                .filter(col("author_id").eq(target));
+                .filter(db::col("author_id").eq(target));
             db::table("feed_deliveries")
                 .insert_using(
                     ["recipient_id", "post_id", "author_id", "created_at"],
@@ -344,12 +365,12 @@ pub async fn change_follow(feed: Feed, viewer: i64, target: i64, follow: bool) -
         }
     } else {
         let removed = edges
-            .filter(col("follower_id").eq(viewer) & col("followee_id").eq(target))
+            .filter(db::col("follower_id").eq(viewer) & db::col("followee_id").eq(target))
             .delete()
             .await?;
         if feed == Feed::Write && removed > 0 {
             db::table("feed_deliveries")
-                .filter(col("recipient_id").eq(viewer) & col("author_id").eq(target))
+                .filter(db::col("recipient_id").eq(viewer) & db::col("author_id").eq(target))
                 .delete()
                 .await?;
         }
@@ -360,7 +381,7 @@ pub async fn change_follow(feed: Feed, viewer: i64, target: i64, follow: bool) -
 pub async fn create_post(feed: Feed, author: User, body: String) -> Result<(i64, Value)> {
     let author_id = author.id;
     lock_author(feed, author_id).await?;
-    let post = create!(Post { author_id, body }).await?;
+    let post = model::create!(Post { author_id, body }).await?;
     if feed == Feed::Write {
         let post_id = post.id;
         let created_at = post.created_at;
@@ -371,10 +392,10 @@ pub async fn create_post(feed: Feed, author: User, body: String) -> Result<(i64,
                 db::raw!("{author_id}::bigint"),
                 db::raw!("{created_at}::timestamptz"),
             ))
-            .filter(col("followee_id").eq(author_id));
+            .filter(db::col("followee_id").eq(author_id));
         let own = db::table("posts")
             .select(["author_id", "id", "author_id", "created_at"])
-            .filter(col("id").eq(post_id));
+            .filter(db::col("id").eq(post_id));
         let rows = db::table("feed_deliveries")
             .insert_using(
                 ["recipient_id", "post_id", "author_id", "created_at"],
@@ -383,7 +404,7 @@ pub async fn create_post(feed: Feed, author: User, body: String) -> Result<(i64,
             .await?;
         record(|stats| stats.deliveries = rows);
     }
-    Ok((post.id, post.response(&author, 0, 0, false)))
+    Ok((post.id, post.response(&author, PostEngagement::default())))
 }
 
 pub async fn delete_post(feed: Feed, viewer: i64, id: i64) -> Result<()> {
@@ -401,16 +422,16 @@ pub async fn delete_post(feed: Feed, viewer: i64, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn change_like(viewer: i64, post_id: i64, like: bool) -> Result<()> {
+pub async fn change_like(viewer: i64, post_id: i64, change: RelationshipChange) -> Result<()> {
     lock_post(post_id).await?;
     let likes = db::table("likes");
-    if like {
+    if change == RelationshipChange::Add {
         likes
-            .insert_or_ignore(values! { post_id: post_id, user_id: viewer })
+            .insert_or_ignore(db::values! { post_id: post_id, user_id: viewer })
             .await?;
     } else {
         likes
-            .filter(col("post_id").eq(post_id) & col("user_id").eq(viewer))
+            .filter(db::col("post_id").eq(post_id) & db::col("user_id").eq(viewer))
             .delete()
             .await?;
     }
@@ -420,7 +441,7 @@ pub async fn change_like(viewer: i64, post_id: i64, like: bool) -> Result<()> {
 pub async fn create_comment(author: User, post_id: i64, body: String) -> Result<Value> {
     lock_post(post_id).await?;
     let author_id = author.id;
-    let comment = create!(Comment {
+    let comment = model::create!(Comment {
         post_id,
         author_id,
         body

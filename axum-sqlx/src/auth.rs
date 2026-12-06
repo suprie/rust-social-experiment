@@ -1,12 +1,12 @@
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use hmac::{Hmac, Mac};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::models::parse_id;
+use crate::models;
 
 pub const TOKEN_LIFETIME: i64 = 3600;
 const ISSUER: &str = "ngecap";
@@ -79,10 +79,12 @@ pub fn verify(token: &str, key: &[u8]) -> Option<i64> {
     {
         return None;
     }
-    parse_id(&claims.sub)
+    models::parse_id(&claims.sub)
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+
     PasswordHash::new(hash).is_ok_and(|hash| {
         Argon2::default()
             .verify_password(password.as_bytes(), &hash)
@@ -99,6 +101,8 @@ pub fn dummy_hash() -> String {
 }
 
 fn hash_password(salt: &[u8; 16]) -> String {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+
     let params = Params::new(65536, 3, 4, Some(32)).expect("valid Argon2id parameters");
     let salt = SaltString::encode_b64(salt).expect("valid salt");
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)

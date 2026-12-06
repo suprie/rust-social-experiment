@@ -2,11 +2,12 @@ use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use axum::Json;
-use axum::body::to_bytes;
+use axum::body;
 use axum::extract::Request;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use jiff::Timestamp;
 use laravel::routing::Router;
 use serde::Deserialize;
@@ -17,8 +18,10 @@ use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
 use crate::auth;
-use crate::models::{parse_id, timestamp};
-use crate::store::{self, DIAGNOSTICS, Diagnostics, Feed};
+use crate::models;
+use crate::store::{
+    self, DIAGNOSTICS, Diagnostics, Feed, FollowList, RelationshipChange, TransactionMode,
+};
 
 pub type Result<T> = std::result::Result<T, ApiError>;
 
@@ -43,30 +46,56 @@ impl From<sqlx::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
-            Self::InvalidRequest => (400, "invalid_request", "The request is invalid."),
+            Self::InvalidRequest => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "The request is invalid.",
+            ),
             Self::InvalidCursor => (
-                400,
+                StatusCode::BAD_REQUEST,
                 "invalid_cursor",
                 "The cursor does not match this list.",
             ),
-            Self::Unauthorized => (401, "unauthorized", "Authentication failed."),
-            Self::Forbidden => (403, "forbidden", "You do not own this resource."),
-            Self::NotFound => (404, "not_found", "The resource does not exist."),
-            Self::SelfFollow => (409, "self_follow", "You cannot follow yourself."),
-            Self::UnsupportedMediaType => {
-                (415, "unsupported_media_type", "Expected application/json.")
-            }
-            Self::Internal => (500, "internal_error", "An internal error occurred."),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Authentication failed.",
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "You do not own this resource.",
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "The resource does not exist.",
+            ),
+            Self::SelfFollow => (
+                StatusCode::CONFLICT,
+                "self_follow",
+                "You cannot follow yourself.",
+            ),
+            Self::UnsupportedMediaType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Expected application/json.",
+            ),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "An internal error occurred.",
+            ),
         };
         let mut response = (
-            StatusCode::from_u16(status).expect("valid status"),
+            status,
             Json(json!({"error": {"code": code, "message": message}})),
         )
             .into_response();
-        if status == 401 {
+        if status == StatusCode::UNAUTHORIZED {
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
-                "Bearer realm=\"ngecap\"".parse().unwrap(),
+                HeaderValue::from_static("Bearer realm=\"ngecap\""),
             );
         }
         response
@@ -105,17 +134,25 @@ impl Operation {
         }
     }
 
-    fn read_only(self) -> bool {
-        matches!(
-            self,
-            Self::GetUser
-                | Self::ListUserPosts
-                | Self::ListFollowers
-                | Self::ListFollowing
-                | Self::GetTimeline
-                | Self::GetPost
-                | Self::ListComments
-        )
+    fn transaction_mode(self) -> TransactionMode {
+        match self {
+            Self::Login
+            | Self::GetUser
+            | Self::ListUserPosts
+            | Self::ListFollowers
+            | Self::ListFollowing
+            | Self::GetTimeline
+            | Self::GetPost
+            | Self::ListComments => TransactionMode::ReadOnlySnapshot,
+            Self::FollowUser
+            | Self::UnfollowUser
+            | Self::CreatePost
+            | Self::DeletePost
+            | Self::LikePost
+            | Self::UnlikePost
+            | Self::CreateComment
+            | Self::DeleteComment => TransactionMode::ReadWrite,
+        }
     }
 }
 
@@ -205,9 +242,11 @@ async fn handle(request: Request, settings: Arc<Settings>, operation: Operation)
                 ("x-bench-pool-wait-us", stats.pool_wait.as_micros()),
                 ("x-bench-deliveries", u128::from(stats.deliveries)),
             ] {
-                response
-                    .headers_mut()
-                    .insert(header, value.to_string().parse().unwrap());
+                response.headers_mut().insert(
+                    header,
+                    HeaderValue::from_str(&value.to_string())
+                        .expect("decimal count is a valid header value"),
+                );
             }
             response
         })
@@ -244,7 +283,7 @@ async fn read_json<T: DeserializeOwned>(request: Request) -> Result<T> {
     {
         return Err(ApiError::UnsupportedMediaType);
     }
-    let bytes = to_bytes(request.into_body(), 64 * 1024)
+    let bytes = body::to_bytes(request.into_body(), 64 * 1024)
         .await
         .map_err(|_| ApiError::InvalidRequest)?;
     serde_json::from_slice(&bytes).map_err(|_| ApiError::InvalidRequest)
@@ -273,9 +312,11 @@ async fn login(request: Request, settings: &Settings) -> Result<Response> {
     {
         return Err(ApiError::InvalidRequest);
     }
-    let user = store::transaction(settings.pool(), true, async |db| {
-        db.login_user(&username).await
-    })
+    let user = store::transaction(
+        settings.pool(),
+        Operation::Login.transaction_mode(),
+        async |db| db.login_user(&username).await,
+    )
     .await?;
     let hash = user
         .as_ref()
@@ -320,7 +361,7 @@ fn resource(request: &Request) -> Result<i64> {
         .path()
         .split('/')
         .nth(3)
-        .and_then(parse_id)
+        .and_then(models::parse_id)
         .ok_or(ApiError::InvalidRequest)
 }
 
@@ -330,7 +371,7 @@ async fn protected(
     operation: Operation,
 ) -> Result<Response> {
     let viewer = subject(&request, settings).ok_or(ApiError::Unauthorized)?;
-    store::transaction(settings.pool(), operation.read_only(), async |db| {
+    store::transaction(settings.pool(), operation.transaction_mode(), async |db| {
         let user = db.user(viewer).await.map_err(|error| match error {
             ApiError::NotFound => ApiError::Unauthorized,
             other => other,
@@ -349,10 +390,8 @@ async fn protected(
                 let page = Page::parse(request.uri().query(), operation, viewer, Some(id))?;
                 match operation {
                     ListUserPosts => db.posts(page, viewer, Some(id), feed).await?,
-                    ListFollowers | ListFollowing => {
-                        db.follows(page, id, matches!(operation, ListFollowers))
-                            .await?
-                    }
+                    ListFollowers => db.follows(page, id, FollowList::Followers).await?,
+                    ListFollowing => db.follows(page, id, FollowList::Following).await?,
                     ListComments => db.comments(page, id).await?,
                     _ => unreachable!(),
                 }
@@ -378,12 +417,17 @@ async fn protected(
             _ => {
                 let id = resource(&request)?;
                 match operation {
-                    FollowUser | UnfollowUser => {
-                        db.change_follow(feed, viewer, id, matches!(operation, FollowUser))
+                    FollowUser => {
+                        db.change_follow(feed, viewer, id, RelationshipChange::Add)
                             .await?
                     }
-                    LikePost | UnlikePost => {
-                        db.change_like(viewer, id, matches!(operation, LikePost))
+                    UnfollowUser => {
+                        db.change_follow(feed, viewer, id, RelationshipChange::Remove)
+                            .await?
+                    }
+                    LikePost => db.change_like(viewer, id, RelationshipChange::Add).await?,
+                    UnlikePost => {
+                        db.change_like(viewer, id, RelationshipChange::Remove)
                             .await?
                     }
                     DeletePost => db.delete_post(feed, viewer, id).await?,
@@ -464,20 +508,20 @@ impl Page {
         let parsed_time =
             OffsetDateTime::from_unix_timestamp_nanos(parsed_time.as_nanosecond()).ok()?;
         let parsed_resource = match resource {
-            Some(id) => Some(parse_id(id)?),
+            Some(id) => Some(models::parse_id(id)?),
             None => None,
         };
         if version != 1
             || operation != self.operation
-            || parse_id(viewer)? != self.viewer
+            || models::parse_id(viewer)? != self.viewer
             || parsed_resource != self.resource
             || time.len() != 27
             || time.starts_with("0000")
-            || timestamp(parsed_time) != time
+            || models::timestamp(parsed_time) != time
         {
             return None;
         }
-        Some((parsed_time, parse_id(id)?))
+        Some((parsed_time, models::parse_id(id)?))
     }
 
     pub fn fetch(&self) -> i64 {
@@ -499,7 +543,7 @@ impl Page {
             self.operation,
             self.viewer.to_string(),
             self.resource.map(|id| id.to_string()),
-            timestamp(time),
+            models::timestamp(time),
             id.to_string(),
         ))
         .expect("cursor is serializable");

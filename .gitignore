@@ -3,3 +3,4 @@
 /.env
 /axum-sqlx/target/**
 __pycache__/
+axum-sqlx/target

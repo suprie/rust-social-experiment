@@ -4,18 +4,32 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{
-    Connection, PgConnection, PgPool, Postgres, QueryBuilder, query, query_as, query_scalar,
-};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 
 use crate::api::{ApiError, Page, Result};
-use crate::models::{Comment, Post, User, timestamp};
+use crate::models::{self, Comment, Post, PostEngagement, User};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
     Read,
     Write,
+}
+
+pub enum TransactionMode {
+    ReadOnlySnapshot,
+    ReadWrite,
+}
+
+pub enum FollowList {
+    Followers,
+    Following,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipChange {
+    Add,
+    Remove,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -42,6 +56,8 @@ fn record_query() {
 }
 
 pub fn pool_from_env() -> std::result::Result<PgPool, String> {
+    use sqlx::Connection;
+
     let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL must be set".to_owned())?;
     let max_connections = std::env::var("DB_MAX_CONNECTIONS")
         .unwrap_or_else(|_| "10".to_owned())
@@ -66,17 +82,19 @@ pub fn pool_from_env() -> std::result::Result<PgPool, String> {
 
 pub async fn transaction<T>(
     pool: &PgPool,
-    read_only: bool,
+    mode: TransactionMode,
     operation: impl AsyncFnOnce(&mut Store<'_>) -> Result<T>,
 ) -> Result<T> {
+    use sqlx::Connection;
+
     let start = Instant::now();
     let mut connection = pool.acquire().await?;
     record(|stats| stats.pool_wait = start.elapsed());
     record_query();
     let mut tx = connection.begin().await?;
-    if read_only {
+    if matches!(mode, TransactionMode::ReadOnlySnapshot) {
         record_query();
-        query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
     }
@@ -148,7 +166,7 @@ impl Store<'_> {
     }
 
     pub async fn user(&mut self, id: i64) -> Result<User> {
-        query_as("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE id = $1")
+        sqlx::query_as("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE id = $1")
             .bind(id)
             .fetch_optional(self.executor())
             .await?
@@ -156,7 +174,7 @@ impl Store<'_> {
     }
 
     pub async fn login_user(&mut self, username: &str) -> Result<Option<User>> {
-        Ok(query_as("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE username = $1")
+        Ok(sqlx::query_as("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE username = $1")
             .bind(username)
             .fetch_optional(self.executor())
             .await?)
@@ -168,7 +186,7 @@ impl Store<'_> {
             return Ok(HashMap::new());
         }
         let ids: Vec<_> = ids.into_iter().collect();
-        let rows = query_as::<_, User>(
+        let rows = sqlx::query_as::<_, User>(
             "SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE id = ANY($1)",
         )
         .bind(ids)
@@ -178,7 +196,7 @@ impl Store<'_> {
     }
 
     async fn counts(&mut self, sql: &'static str, ids: &[i64]) -> Result<HashMap<i64, u64>> {
-        let rows = query_as::<_, CountRow>(sql)
+        let rows = sqlx::query_as::<_, CountRow>(sql)
             .bind(ids)
             .fetch_all(self.executor())
             .await?;
@@ -208,34 +226,38 @@ impl Store<'_> {
                 &ids,
             )
             .await?;
-        let liked: HashSet<i64> =
-            query_scalar("SELECT post_id FROM likes WHERE user_id = $1 AND post_id = ANY($2)")
-                .bind(viewer)
-                .bind(&ids)
-                .fetch_all(self.executor())
-                .await?
-                .into_iter()
-                .collect();
+        let liked: HashSet<i64> = sqlx::query_scalar(
+            "SELECT post_id FROM likes WHERE user_id = $1 AND post_id = ANY($2)",
+        )
+        .bind(viewer)
+        .bind(&ids)
+        .fetch_all(self.executor())
+        .await?
+        .into_iter()
+        .collect();
         posts
             .into_iter()
             .map(|post| {
                 let author = people.get(&post.author_id).ok_or(ApiError::Internal)?;
                 Ok(post.response(
                     author,
-                    likes.get(&post.id).copied().unwrap_or(0),
-                    comments.get(&post.id).copied().unwrap_or(0),
-                    liked.contains(&post.id),
+                    PostEngagement {
+                        likes_count: likes.get(&post.id).copied().unwrap_or(0),
+                        comments_count: comments.get(&post.id).copied().unwrap_or(0),
+                        viewer_has_liked: liked.contains(&post.id),
+                    },
                 ))
             })
             .collect()
     }
 
     pub async fn get_post(&mut self, id: i64, viewer: i64) -> Result<Value> {
-        let post = query_as("SELECT id, author_id, body, created_at FROM posts WHERE id = $1")
-            .bind(id)
-            .fetch_optional(self.executor())
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        let post =
+            sqlx::query_as("SELECT id, author_id, body, created_at FROM posts WHERE id = $1")
+                .bind(id)
+                .fetch_optional(self.executor())
+                .await?
+                .ok_or(ApiError::NotFound)?;
         self.post_responses(vec![post], viewer)
             .await?
             .pop()
@@ -285,7 +307,7 @@ impl Store<'_> {
             return Ok(json!({"items": [], "next_cursor": cursor}));
         }
         let ids: Vec<_> = deliveries.iter().map(|row| row.post_id).collect();
-        let mut posts: HashMap<_, _> = query_as::<_, Post>(
+        let mut posts: HashMap<_, _> = sqlx::query_as::<_, Post>(
             "SELECT id, author_id, body, created_at FROM posts WHERE id = ANY($1)",
         )
         .bind(ids)
@@ -301,18 +323,17 @@ impl Store<'_> {
         Ok(json!({"items": self.post_responses(posts, viewer).await?, "next_cursor": cursor}))
     }
 
-    pub async fn follows(&mut self, page: Page, user_id: i64, followers: bool) -> Result<Value> {
+    pub async fn follows(&mut self, page: Page, user_id: i64, list: FollowList) -> Result<Value> {
         self.user(user_id).await?;
-        let (sql, peer) = if followers {
-            (
+        let (sql, peer) = match list {
+            FollowList::Followers => (
                 "SELECT created_at, follower_id AS peer_id FROM follows WHERE followee_id = ",
                 "follower_id",
-            )
-        } else {
-            (
+            ),
+            FollowList::Following => (
                 "SELECT created_at, followee_id AS peer_id FROM follows WHERE follower_id = ",
                 "followee_id",
-            )
+            ),
         };
         let mut query = QueryBuilder::new(sql);
         query.push_bind(user_id);
@@ -324,14 +345,14 @@ impl Store<'_> {
             .into_iter()
             .map(|row| {
                 let user = people.get(&row.peer_id).ok_or(ApiError::Internal)?;
-                Ok(json!({"user": user.summary(), "followed_at": timestamp(row.created_at)}))
+                Ok(json!({"user": user.summary(), "followed_at": models::timestamp(row.created_at)}))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"items": items, "next_cursor": cursor}))
     }
 
     pub async fn comments(&mut self, page: Page, post_id: i64) -> Result<Value> {
-        let exists: bool = query_scalar("SELECT EXISTS (SELECT 1 FROM posts WHERE id = $1)")
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM posts WHERE id = $1)")
             .bind(post_id)
             .fetch_one(self.executor())
             .await?;
@@ -358,7 +379,7 @@ impl Store<'_> {
     }
 
     async fn lock_post(&mut self, id: i64) -> Result<()> {
-        query_scalar::<_, i64>("SELECT id FROM posts WHERE id = $1 FOR SHARE")
+        sqlx::query_scalar::<_, i64>("SELECT id FROM posts WHERE id = $1 FOR SHARE")
             .bind(id)
             .fetch_optional(self.executor())
             .await?
@@ -369,7 +390,7 @@ impl Store<'_> {
     async fn lock_author(&mut self, feed: Feed, author: i64) -> Result<()> {
         if feed == Feed::Write {
             // Serialize publish, deletion, and edge changes before they read recipient state.
-            query("SELECT pg_advisory_xact_lock($1)")
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
                 .bind(-author)
                 .execute(self.executor())
                 .await?;
@@ -382,20 +403,20 @@ impl Store<'_> {
         feed: Feed,
         viewer: i64,
         target: i64,
-        follow: bool,
+        change: RelationshipChange,
     ) -> Result<()> {
-        if follow && viewer == target {
+        if change == RelationshipChange::Add && viewer == target {
             return Err(ApiError::SelfFollow);
         }
         self.lock_author(feed, target).await?;
-        query_scalar::<_, i64>("SELECT id FROM users WHERE id = $1 FOR SHARE")
+        sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE id = $1 FOR SHARE")
             .bind(target)
             .fetch_optional(self.executor())
             .await?
             .ok_or(ApiError::NotFound)?;
 
-        if follow {
-            let inserted = query(
+        if change == RelationshipChange::Add {
+            let inserted = sqlx::query(
                 "INSERT INTO follows (follower_id, followee_id) VALUES ($1, $2)
                  ON CONFLICT (follower_id, followee_id) DO NOTHING",
             )
@@ -405,7 +426,7 @@ impl Store<'_> {
             .await?
             .rows_affected();
             if feed == Feed::Write && inserted > 0 {
-                query(
+                sqlx::query(
                     "INSERT INTO feed_deliveries (recipient_id, post_id, author_id, created_at)
                      SELECT $1, id, author_id, created_at FROM posts WHERE author_id = $2",
                 )
@@ -415,18 +436,21 @@ impl Store<'_> {
                 .await?;
             }
         } else {
-            let removed = query("DELETE FROM follows WHERE follower_id = $1 AND followee_id = $2")
-                .bind(viewer)
-                .bind(target)
-                .execute(self.executor())
-                .await?
-                .rows_affected();
-            if feed == Feed::Write && removed > 0 {
-                query("DELETE FROM feed_deliveries WHERE recipient_id = $1 AND author_id = $2")
+            let removed =
+                sqlx::query("DELETE FROM follows WHERE follower_id = $1 AND followee_id = $2")
                     .bind(viewer)
                     .bind(target)
                     .execute(self.executor())
-                    .await?;
+                    .await?
+                    .rows_affected();
+            if feed == Feed::Write && removed > 0 {
+                sqlx::query(
+                    "DELETE FROM feed_deliveries WHERE recipient_id = $1 AND author_id = $2",
+                )
+                .bind(viewer)
+                .bind(target)
+                .execute(self.executor())
+                .await?;
             }
         }
         Ok(())
@@ -439,7 +463,7 @@ impl Store<'_> {
         body: String,
     ) -> Result<(i64, Value)> {
         self.lock_author(feed, author.id).await?;
-        let post: Post = query_as(
+        let post: Post = sqlx::query_as(
             "INSERT INTO posts (author_id, body) VALUES ($1, $2)
              RETURNING id, author_id, body, created_at",
         )
@@ -448,7 +472,7 @@ impl Store<'_> {
         .fetch_one(self.executor())
         .await?;
         if feed == Feed::Write {
-            let rows = query(
+            let rows = sqlx::query(
                 "INSERT INTO feed_deliveries (recipient_id, post_id, author_id, created_at)
                  SELECT author_id, id, author_id, created_at FROM posts WHERE id = $1
                  UNION ALL
@@ -462,35 +486,41 @@ impl Store<'_> {
             .rows_affected();
             record(|stats| stats.deliveries = rows);
         }
-        Ok((post.id, post.response(&author, 0, 0, false)))
+        Ok((post.id, post.response(&author, PostEngagement::default())))
     }
 
     pub async fn delete_post(&mut self, feed: Feed, viewer: i64, id: i64) -> Result<()> {
         self.lock_author(feed, viewer).await?;
-        let author: i64 = query_scalar("SELECT author_id FROM posts WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(self.executor())
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        let author: i64 =
+            sqlx::query_scalar("SELECT author_id FROM posts WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(self.executor())
+                .await?
+                .ok_or(ApiError::NotFound)?;
         if author != viewer {
             return Err(ApiError::Forbidden);
         }
-        query("DELETE FROM posts WHERE id = $1")
+        sqlx::query("DELETE FROM posts WHERE id = $1")
             .bind(id)
             .execute(self.executor())
             .await?;
         Ok(())
     }
 
-    pub async fn change_like(&mut self, viewer: i64, post_id: i64, like: bool) -> Result<()> {
+    pub async fn change_like(
+        &mut self,
+        viewer: i64,
+        post_id: i64,
+        change: RelationshipChange,
+    ) -> Result<()> {
         self.lock_post(post_id).await?;
-        let sql = if like {
+        let sql = if change == RelationshipChange::Add {
             "INSERT INTO likes (post_id, user_id) VALUES ($1, $2)
              ON CONFLICT (post_id, user_id) DO NOTHING"
         } else {
             "DELETE FROM likes WHERE post_id = $1 AND user_id = $2"
         };
-        query(sql)
+        sqlx::query(sql)
             .bind(post_id)
             .bind(viewer)
             .execute(self.executor())
@@ -505,7 +535,7 @@ impl Store<'_> {
         body: String,
     ) -> Result<Value> {
         self.lock_post(post_id).await?;
-        let comment: Comment = query_as(
+        let comment: Comment = sqlx::query_as(
             "INSERT INTO comments (post_id, author_id, body) VALUES ($1, $2, $3)
              RETURNING id, post_id, author_id, body, created_at",
         )
@@ -518,15 +548,16 @@ impl Store<'_> {
     }
 
     pub async fn delete_comment(&mut self, viewer: i64, id: i64) -> Result<()> {
-        let author: i64 = query_scalar("SELECT author_id FROM comments WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(self.executor())
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        let author: i64 =
+            sqlx::query_scalar("SELECT author_id FROM comments WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(self.executor())
+                .await?
+                .ok_or(ApiError::NotFound)?;
         if author != viewer {
             return Err(ApiError::Forbidden);
         }
-        query("DELETE FROM comments WHERE id = $1")
+        sqlx::query("DELETE FROM comments WHERE id = $1")
             .bind(id)
             .execute(self.executor())
             .await?;
