@@ -25,7 +25,10 @@ services:
       interval: 2s
       retries: 30
   app:
-    build: ${APP_VARIANT:-./laravel-orm}
+    image: ${COMPOSE_PROJECT_NAME:-rust-social}-${APP_VARIANT:-laravel-orm}:benchmark
+    build:
+      context: .
+      dockerfile: ${APP_VARIANT:-laravel-orm}/Dockerfile
     cpus: 1
     mem_limit: 2g
     depends_on:
@@ -35,12 +38,13 @@ services:
       APP_URL: ${APP_URL:-http://127.0.0.1:8000}
       APP_DEBUG: "false"
       DATABASE_URL: postgres://benchmark:${POSTGRES_PASSWORD:?Set an alphanumeric PostgreSQL password}@db:5432/${BENCH_DB:-benchmark}
+      PGAPPNAME: rust-social-${APP_VARIANT:-laravel-orm}
       DB_CONNECTION: postgres
-      DB_MAX_CONNECTIONS: "10"
+      DB_MAX_CONNECTIONS: "${DB_MAX_CONNECTIONS:-10}"
       DB_TIME_PRECISION: "6"
       FEED_MODE: ${FEED_MODE:-read}
       BENCH_DIAGNOSTICS: ${BENCH_DIAGNOSTICS:-0}
-      NGE_CAP_TOKEN_KEY: ${NGE_CAP_TOKEN_KEY:-}
+      RUST_SOCIAL_TOKEN_KEY: ${RUST_SOCIAL_TOKEN_KEY:-}
     ports:
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
 

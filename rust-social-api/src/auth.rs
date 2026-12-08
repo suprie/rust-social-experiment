@@ -6,12 +6,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::models;
+use rust_social_core::parse_id;
 
 pub const TOKEN_LIFETIME: i64 = 3600;
-const ISSUER: &str = "ngecap";
-const AUDIENCE: &str = "ngecap-api";
-const FIXTURE_PASSWORD: &[u8] = b"ngecap-fixture-password";
+const ISSUER: &str = "rust-social";
+const AUDIENCE: &str = "rust-social-api";
+const FIXTURE_PASSWORD: &[u8] = b"rust-social-fixture-password";
 type Signature = Hmac<Sha256>;
 
 #[derive(Deserialize)]
@@ -31,13 +31,13 @@ struct Claims {
 }
 
 pub fn key_from_env() -> Vec<u8> {
-    let value = std::env::var("NGE_CAP_TOKEN_KEY").expect("set NGE_CAP_TOKEN_KEY");
+    let value = std::env::var("RUST_SOCIAL_TOKEN_KEY").expect("set RUST_SOCIAL_TOKEN_KEY");
     let key = BASE64
         .decode(value)
-        .expect("NGE_CAP_TOKEN_KEY must be unpadded base64url");
+        .expect("RUST_SOCIAL_TOKEN_KEY must be unpadded base64url");
     assert!(
         key.len() >= 32,
-        "NGE_CAP_TOKEN_KEY must decode to at least 32 bytes"
+        "RUST_SOCIAL_TOKEN_KEY must decode to at least 32 bytes"
     );
     key
 }
@@ -79,7 +79,7 @@ pub fn verify(token: &str, key: &[u8]) -> Option<i64> {
     {
         return None;
     }
-    models::parse_id(&claims.sub)
+    parse_id(&claims.sub)
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
@@ -93,11 +93,11 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 }
 
 pub fn fixture_hash() -> String {
-    hash_password(b"ngecap-fixture01")
+    hash_password(b"rust-social-fx01")
 }
 
 pub fn dummy_hash() -> String {
-    hash_password(b"ngecap-dummy--01")
+    hash_password(b"rust-social-du01")
 }
 
 fn hash_password(salt: &[u8; 16]) -> String {

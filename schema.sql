@@ -1,4 +1,4 @@
--- Ngecap benchmark baseline v0.1.0. Apply once to an empty PostgreSQL 16+
+-- rust-social benchmark baseline v0.1.0. Apply once to an empty PostgreSQL 16+
 -- UTF-8 database using its default public schema. No extensions are required.
 -- With psql, use -v ON_ERROR_STOP=1. This file owns its DDL transaction.
 BEGIN;

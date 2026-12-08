@@ -21,7 +21,13 @@ esac
         'full_page_writes', current_setting('full_page_writes'),
         'synchronous_commit', current_setting('synchronous_commit'),
         'shared_buffers', current_setting('shared_buffers'),
-        'max_connections', current_setting('max_connections')
+        'max_connections', current_setting('max_connections'),
+        'connections', (SELECT coalesce(json_agg(counts), '[]'::json) FROM (
+            SELECT application_name, state, wait_event_type, wait_event, count(*) AS connections
+            FROM pg_stat_activity
+            WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+            GROUP BY application_name, state, wait_event_type, wait_event
+        ) counts)
     )" >"$dest"
 if [[ "$1" == after ]]; then
     "${psql_run[@]}" -c "\copy (SELECT queryid, query, calls, rows, total_plan_time, total_exec_time, shared_blks_hit, shared_blks_read, temp_blks_written, wal_records, wal_bytes FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY total_exec_time DESC) TO STDOUT WITH CSV HEADER" >"$output/statements.csv"

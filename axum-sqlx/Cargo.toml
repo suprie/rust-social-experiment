@@ -1,20 +1,13 @@
 [package]
-name = "ngecap-benchmark"
+name = "rust-social-benchmark"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-argon2 = "0.5.3"
 axum = "0.8"
-base64 = "0.22"
-hmac = "0.12"
-jiff = "1"
-mime = "0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_urlencoded = "0.7"
-sha2 = "0.10"
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "postgres", "runtime-tokio", "time", "tls-rustls-ring"] }
-time = "0.3"
+rust-social-api = { path = "../rust-social-api" }
+rust-social-core = { path = "../rust-social-core" }
+rust-social-sqlx = { path = "../rust-social-sqlx" }
+sqlx = { version = "0.9.1", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }

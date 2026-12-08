@@ -6,7 +6,7 @@ variant=${APP_VARIANT:-laravel-orm}
 if [[ "$variant" == laravel_sqlx ]]; then
     variant=laravel-sqlx
 fi
-app=${APP_BIN:-$variant/target/release/ngecap-benchmark}
+app=${APP_BIN:-$variant/target/release/rust-social-benchmark}
 users=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["users"])' "$fixture/manifest.json")
 umask 077
 tokens=$(mktemp "$fixture/tokens.XXXXXX")

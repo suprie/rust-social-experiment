@@ -1,0 +1,15 @@
+services:
+  db:
+    cpus: !reset null
+    mem_limit: !reset null
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - track_io_timing=on
+  app:
+    cpus: !reset null
+    mem_limit: !reset null

@@ -1,0 +1,13 @@
+[package]
+name = "rust-social-sqlx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[dependencies]
+jiff = "1"
+rust-social-core = { path = "../rust-social-core" }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "postgres", "runtime-tokio", "time", "tls-rustls-ring"] }
+time = "0.3"
+tokio = { version = "1", features = ["rt"] }

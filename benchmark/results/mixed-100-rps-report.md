@@ -1,4 +1,4 @@
-# Ngecap mixed-workload benchmark at 100 RPS
+# rust-social mixed-workload benchmark at 100 RPS
 
 The Laravel ORM and direct SQLx runs each completed about 100 requests per second, including failures. Both returned HTTP 404 for all 1,200 scheduled deletes, resulting in a 2.00% unexpected failure rate against the benchmark limit of less than 0.1%. SQLx had a lower median latency on all 13 operations with successful samples in both runs. ORM had a lower P99 on 9 of those 13 operations. The supplied runs establish neither a passing benchmark result at 100 RPS nor a sustainable throughput limit.
 
@@ -44,3 +44,9 @@ In both runs, each of the 13 non-delete operations exceeded 1,000 successful sam
 Each named implementation has one measurement with traffic at one load level. The exports lack fixture checksums, run metadata, passing correctness evidence, and database and resource captures. Common fixture state and resource limits therefore remain unverified, and the observed latency differences cannot be attributed to the database access layer alone.
 
 Source artifacts are under `~/Workspaces/benchmark-result`. Request counts and latencies come from `k6.json`. Response statuses and drops were checked against `k6-points.json.gz`.
+
+## Later local evidence
+
+The December 6 shared-component conformance logs record four passing checks for each of the three variants in both feed modes on the smoke fixture. They verify the API and feed invariants at that scale.
+
+A later local 1,000 RPS mixed capture in `benchmark/output/k6-measure.jBDMd8fu` recorded 598,387 completed requests, no unexpected failures and 1,614 dropped iterations. Its artifacts omit the implementation and host metadata needed to attribute the result. A separate local 100 RPS capture in `benchmark/output/matrix/read-coba.json` recorded 59,988 completed requests, no unexpected failures and 13 dropped iterations. Neither passes the zero-drop rule or provides a matched comparison. The historical delete failures remain unexplained by those artifacts.

@@ -2371,7 +2371,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "ngecap-benchmark"
+name = "rust-social-api"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -2379,12 +2379,46 @@ dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
  "jiff 1.1.0",
- "laravel-rust",
  "mime",
+ "rust-social-core",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-benchmark"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "laravel-rust",
+ "rust-social-api",
+ "rust-social-core",
+ "rust-social-sqlx",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "jiff 1.1.0",
+ "serde_json",
+ "serde_urlencoded",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-sqlx"
+version = "0.1.0"
+dependencies = [
+ "jiff 1.1.0",
+ "rust-social-core",
+ "serde_json",
  "sqlx",
  "time",
  "tokio",

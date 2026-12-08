@@ -71,6 +71,7 @@ run_k6() {
     elif [[ "$mode" == measure ]]; then
         [[ ! -e "$run_dir/k6-points.json.gz" ]] || fail "Metrics already exist in $run_dir. Choose a new RUN_DIR."
         args+=(--out "json=$run_dir/k6-points.json.gz")
+        k6 version >"$run_dir/k6-version.txt"
     fi
     [[ ! -e "$run_dir/$summary" ]] || fail "$run_dir/$summary already exists. Choose a new RUN_DIR."
     printf 'k6 %s (%s) at %s RPS for %s seconds. Summary: %s\n' \
@@ -126,12 +127,12 @@ if [[ -z "${APP_BIN:-}" ]]; then
     command -v cargo >/dev/null || fail "Install Rust through rustup or set APP_BIN to the built API."
     variant=${APP_VARIANT:-laravel-orm}
     (cd "$variant" && cargo build --release --locked)
-    export APP_BIN="$variant/target/release/ngecap-benchmark"
+    export APP_BIN="$variant/target/release/rust-social-benchmark"
 fi
 [[ -x "$APP_BIN" ]] || fail "APP_BIN is not executable at $APP_BIN."
 
-temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ngecap-k6.XXXXXXXX")
-project="ngecap-k6-$(printf '%s' "${temp_dir##*.}" | tr '[:upper:]' '[:lower:]')"
+temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/rust-social-k6.XXXXXXXX")
+project="rust-social-k6-$(printf '%s' "${temp_dir##*.}" | tr '[:upper:]' '[:lower:]')"
 compose=(docker compose --file "$root/compose.yaml" --project-name "$project")
 setup_log="$run_dir/setup.log"
 api_pid=
@@ -153,8 +154,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(12))')
-NGE_CAP_TOKEN_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
-export POSTGRES_PASSWORD NGE_CAP_TOKEN_KEY
+RUST_SOCIAL_TOKEN_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+export POSTGRES_PASSWORD RUST_SOCIAL_TOKEN_KEY
 export DB_PORT=0
 printf 'Preparing the %s-mode smoke fixture. Setup log: %s\n' "$FEED_MODE" "$setup_log" >&2
 "${compose[@]}" up -d --wait db >"$setup_log" 2>&1 || fail "PostgreSQL failed to start. See $setup_log."

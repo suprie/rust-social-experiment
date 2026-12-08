@@ -48,7 +48,7 @@ def request(method, path, status=200, *, user=1, body=None, content_type="applic
             assert set(value) == {"error"} and set(value["error"]) == {"code", "message"}
             assert value["error"]["code"] == code and value["error"]["message"]
         if status == 401:
-            assert response.headers["WWW-Authenticate"] == 'Bearer realm="ngecap"'
+            assert response.headers["WWW-Authenticate"] == 'Bearer realm="rust-social"'
         return value, response.headers
 
 
@@ -64,10 +64,10 @@ def signed_claims(**overrides):
         return base64.urlsafe_b64encode(value).rstrip(b"=")
 
     now = int(time.time())
-    claims = {"iss": "ngecap", "aud": "ngecap-api", "sub": "1", "iat": now, "exp": now + 3600}
+    claims = {"iss": "rust-social", "aud": "rust-social-api", "sub": "1", "iat": now, "exp": now + 3600}
     claims.update(overrides)
     message = encode(b'{"alg":"HS256"}') + b"." + encode(json.dumps(claims).encode())
-    key = base64.urlsafe_b64decode(os.environ["NGE_CAP_TOKEN_KEY"] + "==")
+    key = base64.urlsafe_b64decode(os.environ["RUST_SOCIAL_TOKEN_KEY"] + "==")
     return (message + b"." + encode(hmac.digest(key, message, hashlib.sha256))).decode()
 
 
@@ -118,7 +118,7 @@ def create_post(user, body):
 
 def auth_and_inputs():
     login, headers = request("POST", "/auth/login", user=None,
-                             body={"username": "user_1", "password": "ngecap-fixture-password"})
+                             body={"username": "user_1", "password": "rust-social-fixture-password"})
     assert login["token_type"] == "Bearer" and login["expires_in"] == 3600
     assert login["user"]["id"] == "1" and headers["Cache-Control"] == "no-store"
     profile, _ = request("GET", "/users/1", token=login["access_token"])
@@ -244,16 +244,8 @@ def writes_and_contention():
 
 def equivalent_deliveries():
     if os.environ.get("FEED_MODE") == "write":
-        assert sql("""
-            WITH expected AS (
-                SELECT author_id AS recipient_id, id AS post_id, author_id, created_at FROM posts
-                UNION ALL
-                SELECT f.follower_id, p.id, p.author_id, p.created_at
-                FROM follows f JOIN posts p ON p.author_id = f.followee_id
-            )
-            SELECT EXISTS (SELECT * FROM expected EXCEPT SELECT * FROM feed_deliveries)
-                OR EXISTS (SELECT * FROM feed_deliveries EXCEPT SELECT * FROM expected)
-        """) == "f", "Derived delivery rows differ from the source graph"
+        check = Path(__file__).with_name("check-feed.sql").read_text()
+        assert sql(check) == "t", "Derived delivery rows differ from the source graph"
 
 
 if __name__ == "__main__":

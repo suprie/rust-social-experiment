@@ -4,19 +4,7 @@ set -euo pipefail
 output=${RUN_DIR:?Set RUN_DIR to the directory for the run results}
 psql_run=(psql -X --dbname="$DATABASE_URL" -v ON_ERROR_STOP=1)
 if [[ "${FEED_MODE:-read}" == write ]]; then
-    status=$("${psql_run[@]}" -At <<'SQL'
-WITH expected AS (
-    SELECT author_id AS recipient_id, id AS post_id, author_id, created_at FROM posts
-    UNION ALL
-    SELECT f.follower_id, p.id, p.author_id, p.created_at
-    FROM follows f JOIN posts p ON p.author_id = f.followee_id
-)
-SELECT NOT (
-    EXISTS (SELECT * FROM expected EXCEPT SELECT * FROM feed_deliveries)
-    OR EXISTS (SELECT * FROM feed_deliveries EXCEPT SELECT * FROM expected)
-);
-SQL
-    )
+    status=$("${psql_run[@]}" -At -f "$(dirname "$0")/check-feed.sql")
 else
     status=$("${psql_run[@]}" -Atc "
         SELECT NOT EXISTS (

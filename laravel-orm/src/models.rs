@@ -1,6 +1,7 @@
 use jiff::Timestamp;
 use laravel::model::model;
-use serde_json::{Value, json};
+use rust_social_core::responses::{PostEngagement, comment_response, post_response};
+use serde_json::Value;
 
 #[model]
 pub struct User {
@@ -14,19 +15,17 @@ pub struct User {
     pub created_at: Timestamp,
 }
 
-impl User {
-    pub fn summary(&self) -> Value {
-        json!({
-            "id": self.id.to_string(), "username": self.username,
-            "display_name": self.display_name, "avatar_url": self.avatar_url,
-        })
-    }
-
-    pub fn profile(&self) -> Value {
-        let mut profile = self.summary();
-        profile["bio"] = json!(self.bio);
-        profile["created_at"] = json!(timestamp(self.created_at));
-        profile
+impl From<User> for rust_social_core::User {
+    fn from(row: User) -> Self {
+        Self {
+            id: row.id,
+            username: row.username,
+            password_hash: row.password_hash,
+            display_name: row.display_name,
+            bio: row.bio,
+            avatar_url: row.avatar_url,
+            created_at: row.created_at,
+        }
     }
 }
 
@@ -39,20 +38,9 @@ pub struct Post {
     pub created_at: Timestamp,
 }
 
-#[derive(Default)]
-pub struct PostEngagement {
-    pub likes_count: u64,
-    pub comments_count: u64,
-    pub viewer_has_liked: bool,
-}
-
 impl Post {
-    pub fn response(&self, author: &User, engagement: PostEngagement) -> Value {
-        json!({
-            "id": self.id.to_string(), "author": author.summary(), "body": self.body,
-            "created_at": timestamp(self.created_at), "likes_count": engagement.likes_count,
-            "comments_count": engagement.comments_count, "viewer_has_liked": engagement.viewer_has_liked,
-        })
+    pub fn response(&self, author: &rust_social_core::User, engagement: PostEngagement) -> Value {
+        post_response(self.id, &self.body, self.created_at, author, engagement)
     }
 }
 
@@ -67,21 +55,7 @@ pub struct Comment {
 }
 
 impl Comment {
-    pub fn response(&self, author: &User) -> Value {
-        json!({
-            "id": self.id.to_string(), "post_id": self.post_id.to_string(), "author": author.summary(),
-            "body": self.body, "created_at": timestamp(self.created_at),
-        })
+    pub fn response(&self, author: &rust_social_core::User) -> Value {
+        comment_response(self.id, self.post_id, &self.body, self.created_at, author)
     }
-}
-
-pub fn timestamp(value: Timestamp) -> String {
-    format!("{value:.6}")
-}
-
-pub fn parse_id(value: &str) -> Option<i64> {
-    if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse::<i64>().ok().filter(|id| *id > 0)
 }

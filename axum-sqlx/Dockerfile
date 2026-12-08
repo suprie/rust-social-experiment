@@ -1,14 +1,17 @@
 FROM rust:1.99.0-slim-bookworm AS build
-WORKDIR /build
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY src ./src
+WORKDIR /build/axum-sqlx
+COPY axum-sqlx/Cargo.toml axum-sqlx/Cargo.lock axum-sqlx/rust-toolchain.toml ./
+COPY axum-sqlx/src ./src
+COPY rust-social-sqlx /build/rust-social-sqlx
+COPY rust-social-api /build/rust-social-api
+COPY rust-social-core /build/rust-social-core
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN useradd --system --no-create-home benchmark
-COPY --from=build /build/target/release/ngecap-benchmark /usr/local/bin/ngecap-benchmark
+COPY --from=build /build/axum-sqlx/target/release/rust-social-benchmark /usr/local/bin/rust-social-benchmark
 WORKDIR /app
 USER benchmark
 ENV SERVER_HOST=0.0.0.0 SERVER_PORT=8000
 EXPOSE 8000
-ENTRYPOINT ["ngecap-benchmark"]
+ENTRYPOINT ["rust-social-benchmark"]

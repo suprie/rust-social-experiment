@@ -11,6 +11,7 @@ const phase = __ENV.PHASE || 'measure';
 const rate = Number(__ENV.RATE || 100);
 const seconds = Number(__ENV.DURATION_SECONDS || 600);
 const seed = Number(__ENV.WORKLOAD_SEED || 20261202);
+const readOnlyWarm = workload === 'mixed' && phase === 'warm' && __ENV.BENCH_READ_ONLY_WARM === '1';
 const diagnostics = __ENV.BENCH_DIAGNOSTICS === '1';
 const manifest = workload === 'timeline' ? null : JSON.parse(open(fixture + '/manifest.json'));
 const preparedPages = __ENV.PAGES_FILE ? JSON.parse(open(__ENV.PAGES_FILE)) : null;
@@ -37,7 +38,7 @@ const statuses = {
 
 let operations;
 switch (workload) {
-    case 'mixed': operations = mix.map(([op]) => op); break;
+    case 'mixed': operations = mix.map(([op]) => op).filter(op => !readOnlyWarm || !(op in statuses)); break;
     case 'login': operations = ['login']; break;
     case 'timeline': operations = ['getTimeline']; break;
     case 'contention': operations = contention; break;
@@ -49,6 +50,7 @@ switch (workload) {
 const failures = new Rate('unexpected_failure');
 const requests = new Counter('measured_requests');
 const latency = Object.fromEntries(operations.map(op => [op, new Trend('success_ms_' + op, true)]));
+const attempts = Object.fromEntries(operations.map(op => [op, new Counter('attempts_' + op)]));
 const samples = Object.fromEntries(operations.map(op => [op, new Counter('samples_' + op)]));
 const queries = diagnostics
     ? Object.fromEntries(operations.map(op => [op, new Trend('queries_' + op)])) : {};
@@ -69,7 +71,8 @@ function arrival(entrypoint, rps) {
 if (!Number.isInteger(rate) || rate < 1 || !Number.isInteger(seconds) || seconds < 1) {
     throw new Error('RATE and DURATION_SECONDS must be positive integers');
 }
-if (workload === 'mixed' && Math.ceil(rate * seconds / 100) > manifest.users / 2) {
+const deleteOwners = __ENV.BENCH_READ_ONLY_WARM === '1' ? manifest?.users : manifest?.users / 2;
+if (workload === 'mixed' && !readOnlyWarm && Math.floor(rate * seconds / 100) + 1 > deleteOwners) {
     throw new Error('Reduce the mixed deletion sample window or use the reference fixture');
 }
 const coordinated = workload === 'high' || workload === 'low';
@@ -77,15 +80,21 @@ if (coordinated && (rate < 2 || followerIds.length === 0)) {
     throw new Error('A publish-and-read workload requires at least 2 RPS and a follower fixture');
 }
 const publishRate = Math.max(1, Math.floor(rate / 100));
-const thresholds = phase === 'measure' ? {
-    unexpected_failure: ['rate<0.001'],
+const thresholds = {
+    unexpected_failure: phase === 'measure' ? ['rate<0.001'] : ['rate==0'],
     dropped_iterations: ['count==0'],
-    ...Object.fromEntries(operations.map(op => ['success_ms_' + op, ['p(99)<' + (targets[op] || 200)]])),
-} : {};
+    ...(phase === 'measure' ? Object.fromEntries(operations.map(op =>
+        ['success_ms_' + op, ['p(99)<' + (targets[op] || 200)]])) : {}),
+};
+const scenarios = coordinated
+    ? { publish: arrival('publish', publishRate), read: arrival('read', rate - publishRate) }
+    : { traffic: arrival('traffic', rate) };
+// k6 exposes a runtime options object to handleSummary. Keep the configured
+// values from initialization so the report can match runs on VU capacity.
+const vusByScenario = Object.fromEntries(Object.entries(scenarios).map(([name, config]) =>
+    [name, { preallocated: config.preAllocatedVUs, max: config.maxVUs }]));
 export const options = {
-    scenarios: coordinated
-        ? { publish: arrival('publish', publishRate), read: arrival('read', rate - publishRate) }
-        : { traffic: arrival('traffic', rate) },
+    scenarios,
     thresholds,
     discardResponseBodies: true,
     summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'],
@@ -99,8 +108,8 @@ function random(iteration, salt) {
     return (value ^ (value >>> 16)) >>> 0;
 }
 
-const schedule = mix.flatMap(([op, weight]) => Array(weight).fill(op));
-// Every block of 100 iterations has the same operation counts.
+const schedule = mix.filter(([op]) => operations.includes(op)).flatMap(([op, weight]) => Array(weight).fill(op));
+// Each full schedule has the same operation counts.
 for (let i = schedule.length - 1; i > 0; i--) {
     const swap = random(i, 0x8a29b) % (i + 1);
     [schedule[i], schedule[swap]] = [schedule[swap], schedule[i]];
@@ -120,19 +129,25 @@ function listPath(op, target, post) {
     }[op];
 }
 
-function call(op, method, path, token, body = null, keepBody = false) {
+function call(op, method, path, token, body = null, keepBody = false, depth = 0) {
     const headers = body === null ? {} : { 'Content-Type': 'application/json' };
     if (token) headers.Authorization = 'Bearer ' + token;
     const status = statuses[op] || 200;
+    const tags = { name: op };
+    if (lists.includes(op)) {
+        tags.page_depth = String(depth);
+        tags.page_size = path.includes('limit=4') ? '4' : '20';
+    }
     return http.request(method, base + path, body === null ? null : JSON.stringify(body), {
-        headers, tags: { name: op }, redirects: 0, responseType: keepBody ? 'text' : 'none',
+        headers, tags, redirects: 0, responseType: keepBody ? 'text' : 'none',
         responseCallback: http.expectedStatuses(status),
     });
 }
 
-function measured(op, method, path, actor, body = null, token = tokens[actor - 1]) {
-    const response = call(op, method, path, token, body);
+function measured(op, method, path, actor, body = null, token = tokens[actor - 1], depth = 0) {
+    const response = call(op, method, path, token, body, false, depth);
     requests.add(1);
+    attempts[op].add(1);
     const success = response.status === (statuses[op] || 200);
     failures.add(!success);
     if (success) {
@@ -149,7 +164,7 @@ function measured(op, method, path, actor, body = null, token = tokens[actor - 1
 export function setup() {
     if (workload === 'timeline') {
         const response = call('login', 'POST', '/auth/login', null,
-            { username: 'user_1', password: 'ngecap-fixture-password' }, true);
+            { username: 'user_1', password: 'rust-social-fixture-password' }, true);
         if (response.status !== 200) {
             throw new Error(`Fixture login failed at ${base}/auth/login (HTTP ${response.status}). Check the URL and seed the benchmark fixture on the target.`);
         }
@@ -188,18 +203,19 @@ export function traffic(pages) {
     const iteration = exec.scenario.iterationInTest;
     const actor = random(iteration, 0x421) % manifest.users + 1;
     if (workload === 'login') {
-        measured('login', 'POST', '/auth/login', null, { username: 'user_' + actor, password: 'ngecap-fixture-password' });
+        measured('login', 'POST', '/auth/login', null, { username: 'user_' + actor, password: 'rust-social-fixture-password' });
         return;
     }
-    const op = workload === 'contention' ? contention[iteration % contention.length] : schedule[iteration % 100];
+    const op = workload === 'contention' ? contention[iteration % contention.length] : schedule[iteration % schedule.length];
     const target = workload === 'contention' ? 2 : random(iteration, 0x560) % (manifest.users - 1) + 2;
     const post = workload === 'contention' ? 1 : firstPost(random(iteration, 0x195) % manifest.users + 1);
     if (lists.includes(op)) {
         const percentile = random(iteration, 0x347) % 100;
-        const choices = percentile >= 80 ? pages[op][percentile >= 95 ? 1 : 0] : [];
+        const depth = percentile >= 95 ? 2 : percentile >= 80 ? 1 : 0;
+        const choices = depth ? pages[op][depth - 1] : [];
         if (choices.length) {
             const choice = choices[random(iteration, 0x6be) % choices.length];
-            measured(op, 'GET', choice.url, choice.actor);
+            measured(op, 'GET', choice.url, choice.actor, null, tokens[choice.actor - 1], depth);
         } else {
             measured(op, 'GET', listPath(op, target, post), actor);
         }
@@ -254,6 +270,7 @@ export function handleSummary(data) {
     const own = data.metrics;
     const values = name => own[name] ? own[name].values : {};
     const metrics = Object.fromEntries(operations.map(op => [op, {
+        attempts: values('attempts_' + op).count || 0,
         samples: values('samples_' + op).count || 0,
         target_ms: targets[op] || 200,
         latency_ms: values('success_ms_' + op),
@@ -263,9 +280,13 @@ export function handleSummary(data) {
         } : {}),
     }]));
     const completed = values('measured_requests').count || 0;
+    const successful = Object.values(metrics).reduce((sum, op) => sum + op.samples, 0);
     const output = {
         workload, phase, seconds, seed, offered_rps: rate, completed,
-        achieved_rps: completed / seconds, unexpected_failure_rate: values('unexpected_failure').rate ?? null,
+        achieved_rps: completed / seconds, successful, successful_rps: successful / seconds,
+        unexpected_failure_rate: values('unexpected_failure').rate ?? null,
+        planned_iterations: rate * seconds, read_only_warm: readOnlyWarm,
+        vus_by_scenario: vusByScenario,
         dropped_iterations: values('dropped_iterations').count || 0,
         active_vus: values('vus'), max_vus: values('vus_max'),
         deliveries_per_post: deliveries ? values('deliveries_per_post') : null,

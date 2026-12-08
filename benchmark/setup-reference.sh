@@ -4,14 +4,14 @@ cd "$(dirname "$0")/.."
 
 : "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to the existing database password}"
 : "${DATABASE_URL:?Set DATABASE_URL to an existing maintenance database}"
-: "${NGE_CAP_TOKEN_KEY:?Set NGE_CAP_TOKEN_KEY to the app token signing key}"
+: "${RUST_SOCIAL_TOKEN_KEY:?Set RUST_SOCIAL_TOKEN_KEY to the app token signing key}"
 
 export PATH="$PWD/benchmark/pg-tools:$PATH"
 export BENCH_DB=${BENCH_DB:-benchmark_reference}
 export FIXTURE_DIR=${FIXTURE_DIR:-benchmark/output/$BENCH_DB}
 export OUTPUT_DIR="$FIXTURE_DIR"
 
-app=${APP_BIN:-${APP_VARIANT:-laravel-orm}/target/release/ngecap-benchmark}
+app=${APP_BIN:-${APP_VARIANT:-laravel-orm}/target/release/rust-social-benchmark}
 [[ -x "$app" ]] || { echo "Missing executable $app. Build the selected app first." >&2; exit 1; }
 if [[ -e "$FIXTURE_DIR" ]]; then
     echo "Fixture output already exists: $FIXTURE_DIR. Choose a new FIXTURE_DIR." >&2

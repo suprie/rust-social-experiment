@@ -1,0 +1,12 @@
+[package]
+name = "rust-social-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[dependencies]
+base64 = "0.22"
+jiff = "1"
+serde_json = "1"
+serde_urlencoded = "0.7"
+tokio = { version = "1", features = ["rt"] }

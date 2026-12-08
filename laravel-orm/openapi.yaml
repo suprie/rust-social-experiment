@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Ngecap Benchmark API
+  title: rust-social Benchmark API
   version: 0.1.0
   description: |
     Shared REST JSON baseline for Laravel Rust ORM, Laravel Rust SQLx, and Axum SQLx.
@@ -40,7 +40,7 @@ info:
     against the fixture Argon2id hash. Use Argon2id v19 with m=65536 KiB, t=3,
     p=4, a 16-byte salt, and a 32-byte tag. Verify a dummy hash of the same cost
     for an unknown username. Issue an HS256 JWT with a shared configured key of
-    at least 32 random bytes, iss=ngecap, aud=ngecap-api, sub set to the user ID,
+    at least 32 random bytes, iss=rust-social, aud=rust-social-api, sub set to the user ID,
     integer iat and exp timestamps in Unix seconds, and exp=iat+3600. Protected
     routes verify the pinned algorithm, signature, claims, expiry (zero clock
     tolerance), and that the subject exists. Pre-issue tokens when benchmarking
@@ -537,7 +537,7 @@ components:
           description: Bearer challenge for the API.
           schema:
             type: string
-            const: 'Bearer realm="ngecap"'
+            const: 'Bearer realm="rust-social"'
       content:
         application/json:
           schema:

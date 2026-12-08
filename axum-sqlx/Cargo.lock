@@ -916,7 +916,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ngecap-benchmark"
+name = "rust-social-api"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -925,10 +925,43 @@ dependencies = [
  "hmac 0.12.1",
  "jiff",
  "mime",
+ "rust-social-core",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-benchmark"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rust-social-api",
+ "rust-social-core",
+ "rust-social-sqlx",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "jiff",
+ "serde_json",
+ "serde_urlencoded",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-sqlx"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "rust-social-core",
+ "serde_json",
  "sqlx",
  "time",
  "tokio",

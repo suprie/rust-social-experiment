@@ -1,55 +1,19 @@
-use std::cell::Cell;
+mod models;
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use rust_social_core::diagnostics::record;
+use rust_social_core::responses::PostEngagement;
+use rust_social_core::{
+    Feed, FollowList, Page, RelationshipChange, Result, Store, StoreError, TransactionMode, User,
+};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 
-use crate::api::{ApiError, Page, Result};
-use crate::models::{self, Comment, Post, PostEngagement, User};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Feed {
-    Read,
-    Write,
-}
-
-pub enum TransactionMode {
-    ReadOnlySnapshot,
-    ReadWrite,
-}
-
-pub enum FollowList {
-    Followers,
-    Following,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RelationshipChange {
-    Add,
-    Remove,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct Diagnostics {
-    pub queries: u64,
-    pub pool_wait: Duration,
-    pub deliveries: u64,
-}
-
-tokio::task_local! {
-    pub static DIAGNOSTICS: Cell<Diagnostics>;
-}
-
-fn record(update: impl FnOnce(&mut Diagnostics)) {
-    let _ = DIAGNOSTICS.try_with(|diagnostics| {
-        let mut current = diagnostics.get();
-        update(&mut current);
-        diagnostics.set(current);
-    });
-}
+use crate::models::{Comment, Post, UserRow, sqlx_timestamp, timestamp_from_sqlx};
 
 fn record_query() {
     record(|stats| stats.queries += 1);
@@ -80,32 +44,36 @@ pub fn pool_from_env() -> std::result::Result<PgPool, String> {
         .map_err(|error| error.to_string())
 }
 
-pub async fn transaction<T>(
+pub async fn transaction<T, E>(
     pool: &PgPool,
     mode: TransactionMode,
-    operation: impl AsyncFnOnce(&mut Store<'_>) -> Result<T>,
-) -> Result<T> {
+    operation: impl AsyncFnOnce(&mut SqlxStore<'_>) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E>
+where
+    E: From<StoreError>,
+{
     use sqlx::Connection;
 
     let start = Instant::now();
-    let mut connection = pool.acquire().await?;
+    let mut connection = pool.acquire().await.map_err(StoreError::from)?;
     record(|stats| stats.pool_wait = start.elapsed());
     record_query();
-    let mut tx = connection.begin().await?;
-    if matches!(mode, TransactionMode::ReadOnlySnapshot) {
+    let mut tx = connection.begin().await.map_err(StoreError::from)?;
+    if let Some(statement) = mode.setup_statement() {
         record_query();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        sqlx::query(statement)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(StoreError::from)?;
     }
-    let result = operation(&mut Store {
+    let result = operation(&mut SqlxStore {
         connection: &mut tx,
     })
     .await;
     match result {
         Ok(value) => {
             record_query();
-            tx.commit().await?;
+            tx.commit().await.map_err(StoreError::from)?;
             Ok(value)
         }
         Err(error) => {
@@ -143,7 +111,7 @@ fn paginate(query: &mut QueryBuilder<Postgres>, page: &Page, key: &'static str) 
             .push(" AND (created_at, ")
             .push(key)
             .push(") < (")
-            .push_bind(time)
+            .push_bind(sqlx_timestamp(time))
             .push(", ")
             .push_bind(id)
             .push(")");
@@ -152,32 +120,17 @@ fn paginate(query: &mut QueryBuilder<Postgres>, page: &Page, key: &'static str) 
         .push(" ORDER BY created_at DESC, ")
         .push(key)
         .push(" DESC LIMIT ")
-        .push_bind(page.fetch());
+        .push_bind(i64::try_from(page.fetch()).expect("page length fits in i64"));
 }
 
-pub struct Store<'a> {
+pub struct SqlxStore<'a> {
     connection: &'a mut PgConnection,
 }
 
-impl Store<'_> {
+impl SqlxStore<'_> {
     fn executor(&mut self) -> &mut PgConnection {
         record_query();
         self.connection
-    }
-
-    pub async fn user(&mut self, id: i64) -> Result<User> {
-        sqlx::query_as("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_optional(self.executor())
-            .await?
-            .ok_or(ApiError::NotFound)
-    }
-
-    pub async fn login_user(&mut self, username: &str) -> Result<Option<User>> {
-        Ok(sqlx::query_as("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE username = $1")
-            .bind(username)
-            .fetch_optional(self.executor())
-            .await?)
     }
 
     async fn authors(&mut self, ids: impl Iterator<Item = i64>) -> Result<HashMap<i64, User>> {
@@ -186,13 +139,13 @@ impl Store<'_> {
             return Ok(HashMap::new());
         }
         let ids: Vec<_> = ids.into_iter().collect();
-        let rows = sqlx::query_as::<_, User>(
+        let rows = sqlx::query_as::<_, UserRow>(
             "SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE id = ANY($1)",
         )
         .bind(ids)
         .fetch_all(self.executor())
         .await?;
-        Ok(rows.into_iter().map(|row| (row.id, row)).collect())
+        Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
     }
 
     async fn counts(&mut self, sql: &'static str, ids: &[i64]) -> Result<HashMap<i64, u64>> {
@@ -238,7 +191,7 @@ impl Store<'_> {
         posts
             .into_iter()
             .map(|post| {
-                let author = people.get(&post.author_id).ok_or(ApiError::Internal)?;
+                let author = people.get(&post.author_id).ok_or(StoreError::Internal)?;
                 Ok(post.response(
                     author,
                     PostEngagement {
@@ -251,20 +204,90 @@ impl Store<'_> {
             .collect()
     }
 
-    pub async fn get_post(&mut self, id: i64, viewer: i64) -> Result<Value> {
+    async fn delivered_posts(&mut self, page: Page, viewer: i64) -> Result<Value> {
+        let mut query = QueryBuilder::new(
+            "SELECT post_id, created_at FROM feed_deliveries WHERE recipient_id = ",
+        );
+        query.push_bind(viewer);
+        paginate(&mut query, &page, "post_id");
+        let mut deliveries: Vec<DeliveryRow> =
+            query.build_query_as().fetch_all(self.executor()).await?;
+        let cursor = page.trim(&mut deliveries, |row| {
+            (timestamp_from_sqlx(row.created_at), row.post_id)
+        });
+        if deliveries.is_empty() {
+            return Ok(json!({"items": [], "next_cursor": cursor}));
+        }
+        let ids: Vec<_> = deliveries.iter().map(|row| row.post_id).collect();
+        let mut posts: HashMap<_, _> = sqlx::query_as::<_, Post>(
+            "SELECT id, author_id, body, created_at FROM posts WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(self.executor())
+        .await?
+        .into_iter()
+        .map(|post| (post.id, post))
+        .collect();
+        let posts = deliveries
+            .into_iter()
+            .map(|row| posts.remove(&row.post_id).ok_or(StoreError::Internal))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({"items": self.post_responses(posts, viewer).await?, "next_cursor": cursor}))
+    }
+
+    async fn lock_post(&mut self, id: i64) -> Result<()> {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM posts WHERE id = $1 FOR SHARE")
+            .bind(id)
+            .fetch_optional(self.executor())
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok(())
+    }
+
+    async fn lock_author(&mut self, feed: Feed, author: i64) -> Result<()> {
+        if feed == Feed::Write {
+            // Serialize publish, deletion, and edge changes before they read recipient state.
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(-author)
+                .execute(self.executor())
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Store for SqlxStore<'_> {
+    async fn user(&mut self, id: i64) -> Result<User> {
+        sqlx::query_as::<_, UserRow>("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(self.executor())
+            .await?
+            .map(User::from)
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn login_user(&mut self, username: &str) -> Result<Option<User>> {
+        Ok(sqlx::query_as::<_, UserRow>("SELECT id, username, password_hash, display_name, bio, avatar_url, created_at FROM users WHERE username = $1")
+            .bind(username)
+            .fetch_optional(self.executor())
+            .await?
+            .map(User::from))
+    }
+
+    async fn get_post(&mut self, id: i64, viewer: i64) -> Result<Value> {
         let post =
             sqlx::query_as("SELECT id, author_id, body, created_at FROM posts WHERE id = $1")
                 .bind(id)
                 .fetch_optional(self.executor())
                 .await?
-                .ok_or(ApiError::NotFound)?;
+                .ok_or(StoreError::NotFound)?;
         self.post_responses(vec![post], viewer)
             .await?
             .pop()
-            .ok_or(ApiError::Internal)
+            .ok_or(StoreError::Internal)
     }
 
-    pub async fn posts(
+    async fn posts(
         &mut self,
         page: Page,
         viewer: i64,
@@ -290,40 +313,13 @@ impl Store<'_> {
         }
         paginate(&mut query, &page, "id");
         let mut rows: Vec<Post> = query.build_query_as().fetch_all(self.executor()).await?;
-        let cursor = page.trim(&mut rows, |post| (post.created_at, post.id));
+        let cursor = page.trim(&mut rows, |post| {
+            (timestamp_from_sqlx(post.created_at), post.id)
+        });
         Ok(json!({"items": self.post_responses(rows, viewer).await?, "next_cursor": cursor}))
     }
 
-    async fn delivered_posts(&mut self, page: Page, viewer: i64) -> Result<Value> {
-        let mut query = QueryBuilder::new(
-            "SELECT post_id, created_at FROM feed_deliveries WHERE recipient_id = ",
-        );
-        query.push_bind(viewer);
-        paginate(&mut query, &page, "post_id");
-        let mut deliveries: Vec<DeliveryRow> =
-            query.build_query_as().fetch_all(self.executor()).await?;
-        let cursor = page.trim(&mut deliveries, |row| (row.created_at, row.post_id));
-        if deliveries.is_empty() {
-            return Ok(json!({"items": [], "next_cursor": cursor}));
-        }
-        let ids: Vec<_> = deliveries.iter().map(|row| row.post_id).collect();
-        let mut posts: HashMap<_, _> = sqlx::query_as::<_, Post>(
-            "SELECT id, author_id, body, created_at FROM posts WHERE id = ANY($1)",
-        )
-        .bind(ids)
-        .fetch_all(self.executor())
-        .await?
-        .into_iter()
-        .map(|post| (post.id, post))
-        .collect();
-        let posts = deliveries
-            .into_iter()
-            .map(|row| posts.remove(&row.post_id).ok_or(ApiError::Internal))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"items": self.post_responses(posts, viewer).await?, "next_cursor": cursor}))
-    }
-
-    pub async fn follows(&mut self, page: Page, user_id: i64, list: FollowList) -> Result<Value> {
+    async fn follows(&mut self, page: Page, user_id: i64, list: FollowList) -> Result<Value> {
         self.user(user_id).await?;
         let (sql, peer) = match list {
             FollowList::Followers => (
@@ -339,25 +335,27 @@ impl Store<'_> {
         query.push_bind(user_id);
         paginate(&mut query, &page, peer);
         let mut rows: Vec<FollowRow> = query.build_query_as().fetch_all(self.executor()).await?;
-        let cursor = page.trim(&mut rows, |row| (row.created_at, row.peer_id));
+        let cursor = page.trim(&mut rows, |row| {
+            (timestamp_from_sqlx(row.created_at), row.peer_id)
+        });
         let people = self.authors(rows.iter().map(|row| row.peer_id)).await?;
         let items = rows
             .into_iter()
             .map(|row| {
-                let user = people.get(&row.peer_id).ok_or(ApiError::Internal)?;
+                let user = people.get(&row.peer_id).ok_or(StoreError::Internal)?;
                 Ok(json!({"user": user.summary(), "followed_at": models::timestamp(row.created_at)}))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"items": items, "next_cursor": cursor}))
     }
 
-    pub async fn comments(&mut self, page: Page, post_id: i64) -> Result<Value> {
+    async fn comments(&mut self, page: Page, post_id: i64) -> Result<Value> {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM posts WHERE id = $1)")
             .bind(post_id)
             .fetch_one(self.executor())
             .await?;
         if !exists {
-            return Err(ApiError::NotFound);
+            return Err(StoreError::NotFound);
         }
 
         let mut query = QueryBuilder::new(
@@ -366,39 +364,21 @@ impl Store<'_> {
         query.push_bind(post_id);
         paginate(&mut query, &page, "id");
         let mut rows: Vec<Comment> = query.build_query_as().fetch_all(self.executor()).await?;
-        let cursor = page.trim(&mut rows, |row| (row.created_at, row.id));
+        let cursor = page.trim(&mut rows, |row| {
+            (timestamp_from_sqlx(row.created_at), row.id)
+        });
         let people = self.authors(rows.iter().map(|row| row.author_id)).await?;
         let items = rows
             .into_iter()
             .map(|row| {
-                let author = people.get(&row.author_id).ok_or(ApiError::Internal)?;
+                let author = people.get(&row.author_id).ok_or(StoreError::Internal)?;
                 Ok(row.response(author))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"items": items, "next_cursor": cursor}))
     }
 
-    async fn lock_post(&mut self, id: i64) -> Result<()> {
-        sqlx::query_scalar::<_, i64>("SELECT id FROM posts WHERE id = $1 FOR SHARE")
-            .bind(id)
-            .fetch_optional(self.executor())
-            .await?
-            .ok_or(ApiError::NotFound)?;
-        Ok(())
-    }
-
-    async fn lock_author(&mut self, feed: Feed, author: i64) -> Result<()> {
-        if feed == Feed::Write {
-            // Serialize publish, deletion, and edge changes before they read recipient state.
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(-author)
-                .execute(self.executor())
-                .await?;
-        }
-        Ok(())
-    }
-
-    pub async fn change_follow(
+    async fn change_follow(
         &mut self,
         feed: Feed,
         viewer: i64,
@@ -406,14 +386,14 @@ impl Store<'_> {
         change: RelationshipChange,
     ) -> Result<()> {
         if change == RelationshipChange::Add && viewer == target {
-            return Err(ApiError::SelfFollow);
+            return Err(StoreError::SelfFollow);
         }
         self.lock_author(feed, target).await?;
         sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE id = $1 FOR SHARE")
             .bind(target)
             .fetch_optional(self.executor())
             .await?
-            .ok_or(ApiError::NotFound)?;
+            .ok_or(StoreError::NotFound)?;
 
         if change == RelationshipChange::Add {
             let inserted = sqlx::query(
@@ -456,7 +436,7 @@ impl Store<'_> {
         Ok(())
     }
 
-    pub async fn create_post(
+    async fn create_post(
         &mut self,
         feed: Feed,
         author: User,
@@ -489,16 +469,16 @@ impl Store<'_> {
         Ok((post.id, post.response(&author, PostEngagement::default())))
     }
 
-    pub async fn delete_post(&mut self, feed: Feed, viewer: i64, id: i64) -> Result<()> {
+    async fn delete_post(&mut self, feed: Feed, viewer: i64, id: i64) -> Result<()> {
         self.lock_author(feed, viewer).await?;
         let author: i64 =
             sqlx::query_scalar("SELECT author_id FROM posts WHERE id = $1 FOR UPDATE")
                 .bind(id)
                 .fetch_optional(self.executor())
                 .await?
-                .ok_or(ApiError::NotFound)?;
+                .ok_or(StoreError::NotFound)?;
         if author != viewer {
-            return Err(ApiError::Forbidden);
+            return Err(StoreError::Forbidden);
         }
         sqlx::query("DELETE FROM posts WHERE id = $1")
             .bind(id)
@@ -507,7 +487,7 @@ impl Store<'_> {
         Ok(())
     }
 
-    pub async fn change_like(
+    async fn change_like(
         &mut self,
         viewer: i64,
         post_id: i64,
@@ -528,12 +508,7 @@ impl Store<'_> {
         Ok(())
     }
 
-    pub async fn create_comment(
-        &mut self,
-        author: User,
-        post_id: i64,
-        body: String,
-    ) -> Result<Value> {
+    async fn create_comment(&mut self, author: User, post_id: i64, body: String) -> Result<Value> {
         self.lock_post(post_id).await?;
         let comment: Comment = sqlx::query_as(
             "INSERT INTO comments (post_id, author_id, body) VALUES ($1, $2, $3)
@@ -547,15 +522,15 @@ impl Store<'_> {
         Ok(comment.response(&author))
     }
 
-    pub async fn delete_comment(&mut self, viewer: i64, id: i64) -> Result<()> {
+    async fn delete_comment(&mut self, viewer: i64, id: i64) -> Result<()> {
         let author: i64 =
             sqlx::query_scalar("SELECT author_id FROM comments WHERE id = $1 FOR UPDATE")
                 .bind(id)
                 .fetch_optional(self.executor())
                 .await?
-                .ok_or(ApiError::NotFound)?;
+                .ok_or(StoreError::NotFound)?;
         if author != viewer {
-            return Err(ApiError::Forbidden);
+            return Err(StoreError::Forbidden);
         }
         sqlx::query("DELETE FROM comments WHERE id = $1")
             .bind(id)

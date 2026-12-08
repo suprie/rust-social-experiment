@@ -1,0 +1,5 @@
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${BENCH_NETWORK_SUBNET:?Set an unused private IPv4 subnet}
