@@ -5,8 +5,8 @@ root=$PWD
 
 usage() {
     cat <<'EOF'
-Usage: benchmark/k6.sh [smoke|warm|measure]
-       benchmark/k6.sh <http[s]://host[:port]>
+Usage: benchmark/k6.sh [--repeat] [smoke|warm|measure]
+       benchmark/k6.sh [--repeat] <http[s]://host[:port]>
 
   URL      Log in as fixture user_1 and test timeline reads for 5 seconds at 20 RPS.
   smoke    Start a disposable PostgreSQL instance and local API, then run k6
@@ -15,6 +15,9 @@ Usage: benchmark/k6.sh [smoke|warm|measure]
   measure  Run a 600-second measurement and save k6.json and k6-points.json.gz.
 
 RATE, DURATION_SECONDS, and RUN_DIR are optional for all modes.
+--repeat runs the selected mode five times in sequence. Each run saves its
+results in run-1 through run-5 under a new batch directory inside RUN_DIR
+(default benchmark/output). The batch exits nonzero if any run fails.
 Smoke, warm, and measure accept WORKLOAD=mixed|login|contention|high|low.
 Smoke also accepts FEED_MODE=read|write and SMOKE_PORT (default 18000).
 Warm and measure accept BASE_URL, FIXTURE_DIR, and PAGES_FILE.
@@ -24,6 +27,11 @@ EOF
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
+repeat=0
+if [[ "${1:-}" == --repeat ]]; then
+    repeat=1
+    shift
+fi
 mode=${1:-smoke}
 [[ $# -le 1 ]] || { usage >&2; exit 2; }
 case "$mode" in
@@ -89,6 +97,28 @@ esac
 export DURATION_SECONDS=${DURATION_SECONDS:-$seconds} RATE=${RATE:-$rate}
 [[ "$RATE" =~ ^[1-9][0-9]*$ && "$DURATION_SECONDS" =~ ^[1-9][0-9]*$ ]] ||
     fail "RATE and DURATION_SECONDS must be positive integers."
+if (( repeat )); then
+    batch_parent=${RUN_DIR:-benchmark/output}
+    mkdir -p -- "$batch_parent"
+    batch_parent=$(cd -- "$batch_parent" && pwd -P)
+    batch_dir=$(mktemp -d "$batch_parent/k6-$mode-batch.XXXXXXXX")
+    printf 'k6 batch results: %s\n' "$batch_dir" >&2
+    batch_status=0
+    for ((run = 1; run <= 5; run++)); do
+        printf '\nStarting k6 run %s/5\n' "$run" >&2
+        if RUN_DIR="$batch_dir/run-$run" "$root/benchmark/k6.sh" "$@"; then
+            continue
+        else
+            run_status=$?
+            printf 'k6 run %s/5 exited with status %s\n' "$run" "$run_status" >&2
+            case "$run_status" in 130|143) exit "$run_status" ;; esac
+            if (( batch_status == 0 )); then
+                batch_status=$run_status
+            fi
+        fi
+    done
+    exit "$batch_status"
+fi
 if [[ -n "${RUN_DIR:-}" ]]; then
     mkdir -p -- "$RUN_DIR"
     run_dir=$(cd -- "$RUN_DIR" && pwd -P)
