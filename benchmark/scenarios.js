@@ -162,12 +162,17 @@ function measured(op, method, path, actor, body = null, token = tokens[actor - 1
 }
 
 export function setup() {
-    if (workload === 'timeline') {
-        const response = call('login', 'POST', '/auth/login', null,
-            { username: 'user_1', password: 'rust-social-fixture-password' }, true);
+    if (workload === 'timeline' || workload === 'login') {
+        let password = 'rust-social-fixture-password';
+        let response = call('login', 'POST', '/auth/login', null, { username: 'user_1', password }, true);
+        if (response.status === 401) {
+            password = 'ngecap-fixture-password';
+            response = call('login', 'POST', '/auth/login', null, { username: 'user_1', password }, true);
+        }
         if (response.status !== 200) {
             throw new Error(`Fixture login failed at ${base}/auth/login (HTTP ${response.status}). Check the URL and seed the benchmark fixture on the target.`);
         }
+        if (workload === 'login') return { password };
         const token = response.json('access_token');
         if (typeof token !== 'string' || !token) throw new Error('Fixture login response is missing access_token');
         return { token };
@@ -203,7 +208,7 @@ export function traffic(pages) {
     const iteration = exec.scenario.iterationInTest;
     const actor = random(iteration, 0x421) % manifest.users + 1;
     if (workload === 'login') {
-        measured('login', 'POST', '/auth/login', null, { username: 'user_' + actor, password: 'rust-social-fixture-password' });
+        measured('login', 'POST', '/auth/login', null, { username: 'user_' + actor, password: pages.password });
         return;
     }
     const op = workload === 'contention' ? contention[iteration % contention.length] : schedule[iteration % schedule.length];
@@ -246,7 +251,10 @@ export function traffic(pages) {
             const block = Math.floor(iteration / 100);
             const owner = (phase === 'warm' ? manifest.users - block : block + 1);
             if (op === 'deletePost') {
-                measured(op, 'DELETE', '/posts/' + (firstPost(owner) + manifest.posts_per_user - 2), owner);
+                const reservedPost = phase === 'measure' ? manifest.delete_post_ids?.[block] : undefined;
+                const postId = reservedPost ?? firstPost(owner) + manifest.posts_per_user - 2;
+                const author = reservedPost ? Math.floor((postId - 1) / manifest.posts_per_user) + 1 : owner;
+                measured(op, 'DELETE', '/posts/' + postId, author);
             } else {
                 const comment = (firstPost(owner) - 1) * manifest.comments_stride + 1;
                 measured(op, 'DELETE', '/comments/' + comment, owner);

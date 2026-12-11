@@ -20,6 +20,7 @@ distributions AS (
 SELECT jsonb_build_object(
     'seed', :seed, 'postgres', current_setting('server_version'),
     'users', :users, 'posts_per_user', :posts_per_user, 'comments_stride', :comments_hot,
+    'argon2_parameters', (SELECT split_part(password_hash, '$', 4) FROM users WHERE id = 1),
     'row_counts', jsonb_build_object(
         'users', (SELECT count(*) FROM users), 'posts', (SELECT count(*) FROM posts),
         'follows', (SELECT count(*) FROM follows), 'likes', (SELECT count(*) FROM likes),
@@ -29,4 +30,14 @@ SELECT jsonb_build_object(
     'low_author', (SELECT jsonb_build_object('id', id::text, 'followers', n)
         FROM follower_counts WHERE id > 1 AND n > 0 ORDER BY n, id LIMIT 1),
     'distributions', (SELECT jsonb_object_agg(metric, stats) FROM distributions)
-);
+) || CASE WHEN :'fixture_size' = 'comparison' THEN jsonb_build_object(
+    -- Reference deletes the celebrity's post, then one post from each of 1,000 hot authors.
+    -- Cover those same 1,000 slots with four distinct posts per hot author.
+    -- Leave each author's first post (ordinary mixed traffic) and last post (cursors) alone.
+    'delete_post_ids', ARRAY[:posts_per_user - 1] || ARRAY(
+        SELECT (author - 1) * :posts_per_user + :posts_per_user - 1 - pass
+        FROM generate_series(0, 3) AS pass
+        CROSS JOIN generate_series(2, :hot_users + 1) AS author
+        ORDER BY pass, author
+    )
+) ELSE '{}'::jsonb END;

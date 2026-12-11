@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use rust_social_core::parse_id;
@@ -7,7 +8,17 @@ use crate::auth;
 pub fn run(mut args: impl Iterator<Item = String>) -> Option<ExitCode> {
     match args.next().as_deref() {
         Some("fixture-hash") => {
-            println!("{}", auth::fixture_hash());
+            let hash = match args.next() {
+                None => auth::fixture_hash(),
+                Some(value) => {
+                    let Ok(iterations) = value.parse::<NonZeroU32>() else {
+                        eprintln!("fixture-hash requires a positive iteration count");
+                        return Some(ExitCode::FAILURE);
+                    };
+                    auth::fixture_hash_with_iterations(iterations.get())
+                }
+            };
+            println!("{hash}");
         }
         Some("fixture-token") => {
             let key = auth::key_from_env();

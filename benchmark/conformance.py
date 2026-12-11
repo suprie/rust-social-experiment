@@ -18,6 +18,7 @@ BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8000").rstrip("/") + "/v1"
 FIXTURE = Path(os.environ.get("FIXTURE_DIR", "benchmark/output/fixture"))
 TOKENS = (FIXTURE / "tokens.txt").read_text().splitlines()
 MANIFEST = json.loads((FIXTURE / "manifest.json").read_text())
+TOKEN_LIFETIME = 24 * 60 * 60
 
 
 def request(method, path, status=200, *, user=1, body=None, content_type="application/json",
@@ -38,8 +39,9 @@ def request(method, path, status=200, *, user=1, body=None, content_type="applic
         response = error
     with response:
         payload = response.read()
-        assert response.status == status, (method, path, status, response.status, payload[:500])
-        if status == 204:
+        expected = status if isinstance(status, tuple) else (status,)
+        assert response.status in expected, (method, path, status, response.status, payload[:500])
+        if response.status == 204:
             assert payload == b"", (method, path, payload)
             return None, response.headers
         assert response.headers.get_content_type() == "application/json"
@@ -47,7 +49,7 @@ def request(method, path, status=200, *, user=1, body=None, content_type="applic
         if code:
             assert set(value) == {"error"} and set(value["error"]) == {"code", "message"}
             assert value["error"]["code"] == code and value["error"]["message"]
-        if status == 401:
+        if response.status == 401:
             assert response.headers["WWW-Authenticate"] == 'Bearer realm="rust-social"'
         return value, response.headers
 
@@ -64,7 +66,7 @@ def signed_claims(**overrides):
         return base64.urlsafe_b64encode(value).rstrip(b"=")
 
     now = int(time.time())
-    claims = {"iss": "rust-social", "aud": "rust-social-api", "sub": "1", "iat": now, "exp": now + 3600}
+    claims = {"iss": "rust-social", "aud": "rust-social-api", "sub": "1", "iat": now, "exp": now + TOKEN_LIFETIME}
     claims.update(overrides)
     message = encode(b'{"alg":"HS256"}') + b"." + encode(json.dumps(claims).encode())
     key = base64.urlsafe_b64decode(os.environ["RUST_SOCIAL_TOKEN_KEY"] + "==")
@@ -117,13 +119,21 @@ def create_post(user, body):
 
 
 def auth_and_inputs():
-    login, headers = request("POST", "/auth/login", user=None,
+    login, headers = request("POST", "/auth/login", (200, 401), user=None,
                              body={"username": "user_1", "password": "rust-social-fixture-password"})
-    assert login["token_type"] == "Bearer" and login["expires_in"] == 3600
+    if headers.get("WWW-Authenticate"):
+        # Snapshots seeded before the project rename have the original password.
+        assert login["error"]["code"] == "unauthorized"
+        login, headers = request("POST", "/auth/login", user=None,
+                                 body={"username": "user_1", "password": "ngecap-fixture-password"})
+    assert login["token_type"] == "Bearer" and login["expires_in"] == TOKEN_LIFETIME
     assert login["user"]["id"] == "1" and headers["Cache-Control"] == "no-store"
     profile, _ = request("GET", "/users/1", token=login["access_token"])
     assert set(profile) == {"id", "username", "display_name", "bio", "avatar_url", "created_at"}
     assert profile["created_at"] == "2025-01-01T00:00:00.000000Z"
+    now = int(time.time())
+    legacy_profile, _ = request("GET", "/users/1", token=signed_claims(iat=now, exp=now + 3600))
+    assert legacy_profile == profile
     wrong, _ = request("POST", "/auth/login", 401, user=None, body={"username": "user_1", "password": "wrong"}, code="unauthorized")
     unknown, _ = request("POST", "/auth/login", 401, user=None, body={"username": "nonexistent", "password": "wrong"}, code="unauthorized")
     assert wrong == unknown
@@ -131,7 +141,8 @@ def auth_and_inputs():
     invalid_tokens = [
         TOKENS[0][:-2] + ("aa" if TOKENS[0][-2:] != "aa" else "bb"),
         signed_claims(sub="9223372036854775807"),
-        signed_claims(iat=int(time.time()) - 3600, exp=int(time.time())),
+        signed_claims(iat=now - TOKEN_LIFETIME, exp=now),
+        signed_claims(iat=now, exp=now + TOKEN_LIFETIME + 1),
         signed_claims(aud="different"),
         signed_claims(iss="different"),
     ]

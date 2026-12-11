@@ -11,6 +11,7 @@ from statistics import median
 
 
 REFERENCE_VARIANTS = ("laravel-orm", "laravel-sqlx", "axum-sqlx")
+CAPACITY_USERS = 2000
 REFERENCE_OPERATIONS = {
     "getTimeline", "getPost", "getUser", "listUserPosts", "listFollowers", "listFollowing",
     "listComments", "followUser", "unfollowUser", "likePost", "unlikePost", "createPost",
@@ -108,12 +109,19 @@ def result(directory, minimum):
         failures.append("diagnostics enabled")
     if metadata.get("pool_cap") is None:
         failures.append("missing pool configuration")
-    if not read(directory / "correctness.json", {}).get("correctness_passed"):
-        failures.append("correctness")
+    correctness = read(directory / "correctness.json")
+    if correctness is None:
+        failures.append("missing correctness evidence (correctness.json)")
+    elif not correctness.get("correctness_passed"):
+        failures.append("correctness checks did not pass")
     if not fixture.get("snapshot_sha256"):
         failures.append("missing snapshot ID")
-    if fixture.get("users") != 100000:
-        failures.append("non-reference fixture")
+    users = fixture.get("users")
+    if users not in (CAPACITY_USERS, 25000, 100000):
+        failures.append("non-comparison fixture")
+    if users == 25000 and summary["workload"] == "mixed":
+        if len(fixture.get("delete_post_ids", [])) != 1001 or not read(directory / "delete-fanout.json"):
+            failures.append("missing comparison delete-target evidence")
     for op, stats in summary["operations"].items():
         if stats["samples"] < minimum:
             insufficient.append(op)
@@ -136,16 +144,19 @@ def result(directory, minimum):
     generator = directory / "k6-version.txt"
     host = read(directory.parent / "docker-host.json")
     mode = metadata["mode"] + (" (diagnostic)" if summary["diagnostics"] else "")
+    images = {k: v.get("image") for k, v in (limits_before or {}).items()}
+    image_evidence = read(directory.parent / f"app-image-{metadata.get('variant')}.json", {})
+    app_content = image_evidence.get("content") if image_evidence.get("id") == images.get("app") else None
     return {
         "directory": directory, "variant": metadata.get("variant", "unknown"), "mode": mode,
         "repeat": metadata["repeat"], "pool": metadata.get("pool_cap"), "warm": warm,
         "limits": {k: (v["nanocpus"], v["memory"]) for k, v in (limits_before or {}).items()},
-        "images": {k: v.get("image") for k, v in (limits_before or {}).items()},
+        "images": images, "app_image_content": app_content,
         "successful_rps": successful / summary["seconds"], "connections": connection_counts,
         "generator": generator.read_text().strip() if generator.exists() else None, "host": host,
         "db_settings": {key: value for key, value in before.items()
                         if key not in {"lsn", "database", "connections"}},
-        "summary": summary, "snapshot": fixture.get("snapshot_sha256"),
+        "summary": summary, "snapshot": fixture.get("snapshot_sha256"), "fixture_users": users,
         "failures": failures, "insufficient": insufficient,
         "wal": wal, "storage": read(directory / "feed-after.json", {}).get("bytes"),
         "resources": resources,
@@ -171,7 +182,7 @@ def reference_coverage(runs, repeats):
     print("\n## Reference matrix acceptance at 100 RPS\n")
     candidates = defaultdict(list)
     for run in runs:
-        if run["summary"]["workload"] == "mixed" and run["summary"]["offered_rps"] == 100:
+        if run["fixture_users"] == 100000 and run["summary"]["workload"] == "mixed" and run["summary"]["offered_rps"] == 100:
             candidates[run["variant"], run["mode"]].append(run)
 
     required_limits = {"app": (10**9, 2 * 1024**3), "db": (2 * 10**9, 4 * 1024**3)}
@@ -261,9 +272,9 @@ def mode_report(runs, repeats):
         else:
             print(f"Highest passing tested rate is **{cap:,} RPS**.")
     else:
-        print("The matrix contains no passing load level.")
+        print("No tested load level met the report's acceptance criteria.")
     if failed:
-        print(f"First failed rate is **{min(failed):,} RPS**.")
+        print(f"Lowest rate with failed acceptance checks is **{min(failed):,} RPS**.")
 
 
 def variant_comparison(by_workload, repeats):
@@ -401,6 +412,44 @@ def report(runs, repeats):
         print(f"| {workload} | {rate:,} | {op} | {values} |")
 
 
+def fixture_comparison(runs):
+    pairs = defaultdict(dict)
+    for run in runs:
+        if run["fixture_users"] not in (25000, 100000) or run["failures"] or run["insufficient"]:
+            continue
+        summary = run["summary"]
+        key = (
+            summary["workload"], run["mode"], summary["offered_rps"], run["variant"], run["repeat"],
+            json.dumps(comparability(run), sort_keys=True), run["images"].get("db"),
+            json.dumps(run["app_image_content"] or run["images"].get("app"), sort_keys=True),
+        )
+        pairs[key].setdefault(run["fixture_users"], []).append(run)
+
+    latencies = defaultdict(list)
+    for key, sizes in pairs.items():
+        if len(sizes.get(25000, [])) != 1 or len(sizes.get(100000, [])) != 1:
+            continue
+        reference = sizes[100000][0]["summary"]["operations"]
+        comparison = sizes[25000][0]["summary"]["operations"]
+        for operation in sorted(reference.keys() & comparison.keys()):
+            before = reference[operation]["latency_ms"]["p(99)"]
+            after = comparison[operation]["latency_ms"]["p(99)"]
+            latencies[(*key[:4], operation)].append((before, after))
+
+    print("\n## Paired Fixture Sizes\n")
+    if not latencies:
+        print("No eligible pairs with matching run settings and image content.")
+        return
+    print("| Workload | Feed | Offered RPS | Implementation | Operation | Pairs | 100,000 / 25,000 P99 ms | Median paired change |")
+    print("| --- | --- | ---: | --- | --- | ---: | --- | ---: |")
+    for (workload, feed, rate, variant, operation), samples in sorted(latencies.items()):
+        reference, comparison = zip(*samples)
+        changes = [100 * (after / before - 1) for before, after in samples if before > 0]
+        change = f"{median(changes):+.1f}%" if changes else "—"
+        print(f"| {workload} | {feed} | {rate:,} | {variant} | {operation} | {len(samples)} | "
+              f"{spread(reference, 2)} / {spread(comparison, 2)} | {change} |")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("matrix", type=Path, nargs="+",
@@ -429,7 +478,15 @@ if __name__ == "__main__":
             runs.append(result(directory, args.minimum_samples))
         except (ValueError, KeyError, TypeError) as error:
             missing.append((f"{directory.parent.name}/{directory.name}", str(error)))
-    report(runs, args.repeats)
+    by_size = defaultdict(list)
+    for run in runs:
+        by_size[run["fixture_users"]].append(run)
+    for users, cohort in sorted(by_size.items(), key=lambda item: item[0] or 0):
+        if len(by_size) > 1:
+            print(f"\n## Fixture size {users if users is not None else 'unknown'}\n")
+        report(cohort, args.repeats)
+    if 25000 in by_size and 100000 in by_size:
+        fixture_comparison(runs)
     if missing:
         print("\n## Incomplete runs\n")
         for name, error in missing:

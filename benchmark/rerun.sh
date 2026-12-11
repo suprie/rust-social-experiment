@@ -7,8 +7,9 @@ usage() {
     cat <<'EOF'
 Usage: benchmark/rerun.sh [options] [variant ...]
 
-Rebuild, restore a clean PostgreSQL database from the fixture snapshot, start
-the selected app variant(s) via Docker Compose, and run warm-up + measurement.
+Build the selected app variant(s), prepare fresh PostgreSQL databases, and run
+warm-up + measurement. Write mode builds and verifies one database template per
+matrix and clones it for each fresh database.
 
 Variants (default: $APP_VARIANT or axum-sqlx):
   laravel-orm   Laravel Rust ORM
@@ -20,6 +21,7 @@ Options:
   --conformance   Run benchmark/conformance.py on a separate clean restore first
   --cleanup-scratch  Drop this invocation's successful scratch restores after
                      collecting their evidence (requires --conformance)
+  --release-network  Remove this project's stopped containers and network, retaining its volume
   --prepare-only  Prepare DB + app on this host and build a run-specific k6 bundle
                   for running k6 from another machine (requires one variant and one repeat)
   -h, --help      Show this help
@@ -37,8 +39,10 @@ Environment overrides:
   WARM_SECONDS       Warm-up duration in seconds (default: 5 smoke, 120 reference)
   MEASURE_SECONDS    Measurement duration in seconds (default: 5 smoke, 1200 reference)
   WORKLOAD_SEED      k6 seed (default: 20261202)
-  FIXTURE_SIZE       smoke (default) or reference (used only if FIXTURE_DIR is missing)
+  FIXTURE_SIZE       smoke (default), capacity (2,000 users), comparison (25,000 users), or reference
   FIXTURE_DIR        Fixture directory (default: benchmark/output/fixture-$FIXTURE_SIZE)
+  FIXTURE_ARGON2_ITERATIONS  Optional iteration count for benchmark account hashes
+  MINIMUM_SAMPLES    Successful samples per operation required by the report (default: 1000)
   APP_BIND           Bind address on host (default: 127.0.0.1, or 0.0.0.0 with --prepare-only)
   POSTGRES_PASSWORD  PostgreSQL password (generated if unset)
   RUST_SOCIAL_TOKEN_KEY  JWT signing key (generated if unset)
@@ -48,12 +52,14 @@ EOF
 run_conformance=0
 prepare_only=0
 cleanup_scratch=0
+release_network=0
 variants=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --all) variants=(laravel-orm laravel-sqlx axum-sqlx) ;;
         --conformance) run_conformance=1 ;;
         --cleanup-scratch) cleanup_scratch=1 ;;
+        --release-network) release_network=1 ;;
         --prepare-only) prepare_only=1 ;;
         -h|--help) usage; exit 0 ;;
         laravel-orm|laravel-sqlx|axum-sqlx) variants+=("$1") ;;
@@ -70,14 +76,16 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 export FEED_MODE=${FEED_MODE:-read} WORKLOAD=${WORKLOAD:-mixed}
 export FIXTURE_SIZE=${FIXTURE_SIZE:-smoke} REPEATS=${REPEATS:-1}
+MINIMUM_SAMPLES=${MINIMUM_SAMPLES:-1000}
 START_REPEAT=${START_REPEAT:-1}
 BENCH_MIN_FREE_KIB=${BENCH_MIN_FREE_KIB:-0}
 export DB_MAX_CONNECTIONS=${DB_MAX_CONNECTIONS:-10} BENCH_DIAGNOSTICS=${BENCH_DIAGNOSTICS:-0}
 export WORKLOAD_SEED=${WORKLOAD_SEED:-20261202}
 case "$FIXTURE_SIZE" in
     smoke) default_rate=10; default_warm=5; default_measure=5 ;;
-    reference) default_rate=100; default_warm=120; default_measure=1200 ;;
-    *) fail "FIXTURE_SIZE must be smoke or reference." ;;
+    capacity) default_rate=200; default_warm=15; default_measure=60 ;;
+    comparison|reference) default_rate=100; default_warm=120; default_measure=1200 ;;
+    *) fail "FIXTURE_SIZE must be smoke, capacity, comparison, or reference." ;;
 esac
 export RATE=${RATE:-$default_rate} WARM_SECONDS=${WARM_SECONDS:-$default_warm}
 export MEASURE_SECONDS=${MEASURE_SECONDS:-$default_measure}
@@ -93,11 +101,11 @@ for value in "$WORKLOAD_SEED" "$BENCH_DIAGNOSTICS" "${PREALLOCATED_VUS:-0}" "${M
     [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] || fail "Seed, diagnostics and VU overrides must be nonnegative integers."
 done
 [[ "$BENCH_DIAGNOSTICS" == 0 || "$BENCH_DIAGNOSTICS" == 1 ]] || fail "BENCH_DIAGNOSTICS must be 0 or 1."
-for value in "$RATE" "$REPEATS" "$START_REPEAT" "$WARM_SECONDS" "$MEASURE_SECONDS" "$DB_MAX_CONNECTIONS"; do
-    [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "Rate, repeats, durations and pool size must be positive integers."
+for value in "$RATE" "$REPEATS" "$START_REPEAT" "$WARM_SECONDS" "$MEASURE_SECONDS" "$DB_MAX_CONNECTIONS" "$MINIMUM_SAMPLES"; do
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "Rate, repeats, durations, pool size and sample minimum must be positive integers."
 done
-if [[ "$WORKLOAD" != login ]] && (( WARM_SECONDS + MEASURE_SECONDS >= 3600 )); then
-    fail "Warm-up and measurement must fit within the one-hour fixture token lifetime."
+if [[ "$WORKLOAD" != login ]] && (( WARM_SECONDS + MEASURE_SECONDS >= 24 * 60 * 60 )); then
+    fail "Warm-up and measurement must fit within the 24-hour fixture token lifetime."
 fi
 if (( prepare_only )); then
     [[ ${#variants[@]} == 1 && "$REPEATS" == 1 ]] || fail "--prepare-only requires one variant and one repeat."
@@ -147,7 +155,13 @@ for object in container volume network; do
     fi
     [[ -z "$existing" ]] || fail "Compose project $COMPOSE_PROJECT_NAME already has a $object."
 done
-export FIXTURE_DIR=${FIXTURE_DIR:-$root/benchmark/output/fixture-$FIXTURE_SIZE}
+fixture_suffix=
+if [[ -n "${FIXTURE_ARGON2_ITERATIONS:-}" ]]; then
+    [[ "$FIXTURE_ARGON2_ITERATIONS" =~ ^[1-9][0-9]{0,9}$ ]] ||
+        fail "FIXTURE_ARGON2_ITERATIONS must be a positive integer."
+    fixture_suffix="-argon2-t$FIXTURE_ARGON2_ITERATIONS"
+fi
+export FIXTURE_DIR=${FIXTURE_DIR:-$root/benchmark/output/fixture-$FIXTURE_SIZE$fixture_suffix}
 printf '%s\n' "$COMPOSE_PROJECT_NAME" >"$matrix_dir/compose-project.txt"
 printf '%s\n' "$COMPOSE_FILE" >"$matrix_dir/compose-file.txt"
 if [[ "$COMPOSE_FILE" == *:compose.benchmark-network.yaml ]]; then
@@ -167,7 +181,12 @@ db_started=0
 keep_running=0
 cleanup() {
     if (( db_started && ! keep_running )); then
-        docker compose stop >>"$matrix_dir/compose.log" 2>&1 || echo "Could not stop $COMPOSE_PROJECT_NAME" >&2
+        local action=stop
+        if (( release_network )); then
+            action=down
+        fi
+        docker compose "$action" >>"$matrix_dir/compose.log" 2>&1 ||
+            echo "Compose $action failed for $COMPOSE_PROJECT_NAME. See $matrix_dir/compose.log." >&2
     fi
 }
 trap cleanup EXIT
@@ -178,15 +197,17 @@ docker compose up -d --wait db >>"$matrix_dir/compose.log" 2>&1
 db_address=$(docker compose port db 5432)
 db_url="postgres://benchmark:$POSTGRES_PASSWORD@127.0.0.1:${db_address##*:}"
 use_new_db() {
+    local database=$1
+    shift
     if (( BENCH_MIN_FREE_KIB )); then
         local free_kib
         free_kib=$(df -Pk "$root" | awk 'END { print $4 }')
         [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= BENCH_MIN_FREE_KIB )) ||
-            fail "Only $free_kib KiB free before restoring $1. Required $BENCH_MIN_FREE_KIB KiB."
+            fail "Only $free_kib KiB free before preparing $database. Required $BENCH_MIN_FREE_KIB KiB."
     fi
     scratch_database=
-    export BENCH_DB=$1 DATABASE_URL="$db_url/$1"
-    createdb --maintenance-db="$db_url/postgres" "$BENCH_DB"
+    export BENCH_DB=$database DATABASE_URL="$db_url/$database"
+    createdb --maintenance-db="$db_url/postgres" "$@" "$BENCH_DB"
     scratch_database=$BENCH_DB
 }
 
@@ -230,15 +251,51 @@ for extra in high-followers.txt low-followers.txt; do
         cp "$snapshot_dir/$extra" "$FIXTURE_DIR/"
     fi
 done
-python3 - "$FIXTURE_DIR/manifest.json" "$FIXTURE_SIZE" <<'PY'
+python3 - "$FIXTURE_DIR/manifest.json" "$FIXTURE_SIZE" "${FIXTURE_ARGON2_ITERATIONS:-}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-expected = {"smoke": 200, "reference": 100000}[sys.argv[2]]
-if json.loads(Path(sys.argv[1]).read_text())["users"] != expected:
+expected = {"smoke": 200, "capacity": 2000, "comparison": 25000, "reference": 100000}[sys.argv[2]]
+manifest = json.loads(Path(sys.argv[1]).read_text())
+if manifest["users"] != expected:
     sys.exit(f"FIXTURE_SIZE={sys.argv[2]} requires {expected} users.")
+if sys.argv[2] == "comparison" and len(manifest.get("delete_post_ids", [])) != 1001:
+    sys.exit("The comparison fixture requires 1,001 reserved celebrity and hot-author post IDs.")
+if sys.argv[3] and f"t={sys.argv[3]}" not in (manifest.get("argon2_parameters") or "").split(","):
+    sys.exit(f"The requested fixture must have Argon2id t={sys.argv[3]}. Choose a matching snapshot or a new FIXTURE_DIR.")
 PY
+
+write_template=fixture_write_template
+template_evidence="$matrix_dir/write-template"
+build_write_template() (
+    use_new_db "$write_template"
+    FIXTURE_DIR="$snapshot_dir" RUN_DIR="$template_evidence" benchmark/restore.sh
+    local equivalent
+    equivalent=$(psql -XAt --dbname="$DATABASE_URL" -v ON_ERROR_STOP=1 -f benchmark/check-feed.sql)
+    [[ "$equivalent" == t ]] || fail "The write-feed template does not match the source graph."
+    # The database owner can clone this database through the maintenance DB.
+    # Disallow direct connections so the template stays pristine after verification.
+    psql -X --dbname="$db_url/postgres" -v ON_ERROR_STOP=1 \
+        -c "ALTER DATABASE $write_template WITH ALLOW_CONNECTIONS false"
+    printf '%s\n' "$write_template" >"$template_evidence/verified-database.txt"
+)
+
+prepare_run_db() {
+    local database=$1 evidence_dir=$2
+    if [[ "$FEED_MODE" == write ]]; then
+        [[ -s "$template_evidence/verified-database.txt" ]] || fail "The write-feed template is not verified."
+        mkdir -p "$evidence_dir"
+        # FILE_COPY limits clone WAL. Its checkpoints happen before app warm-up.
+        { time use_new_db "$database" --template="$write_template" --strategy=file_copy 2>&3; } \
+            3>&2 2>"$evidence_dir/database-clone.time"
+        cp "$template_evidence/"{fixture.json,feed-before.json} "$evidence_dir/"
+        cp "$template_evidence/verified-database.txt" "$evidence_dir/database-template.txt"
+    else
+        use_new_db "$database"
+        FIXTURE_DIR="$snapshot_dir" RUN_DIR="$evidence_dir" benchmark/restore.sh
+    fi
+}
 
 start_app() {
     docker compose up -d --no-deps --force-recreate app
@@ -274,8 +331,7 @@ run_variant() (
         if [[ -s "$proof_log" ]]; then
             cp "$proof_log" "$run_dir/conformance.log"
         else
-            use_new_db "${db_prefix}_proof"
-            FIXTURE_DIR="$snapshot_dir" RUN_DIR="$run_dir/conformance" benchmark/restore.sh
+            prepare_run_db "${db_prefix}_proof" "$run_dir/conformance"
             benchmark/prepare-tokens.sh
             start_app
             python3 benchmark/conformance.py | tee "$run_dir/conformance.log"
@@ -286,8 +342,7 @@ run_variant() (
         fi
     fi
 
-    use_new_db "$db_prefix"
-    FIXTURE_DIR="$snapshot_dir" benchmark/restore.sh
+    prepare_run_db "$db_prefix" "$run_dir"
     if [[ "$WORKLOAD" == mixed ]]; then
         python3 benchmark/check-deletions.py
     fi
@@ -371,17 +426,26 @@ BUNDLE
 )
 
 matrix_status=0
+built_any=0
 # Keep compilation out of the measured sequence and record each build failure.
 for variant in "${variants[@]}"; do
     printf '\n=== Building %s ===\n' "$variant"
     if (export APP_VARIANT=$variant
-        (cd "$variant" && cargo build --release --locked) && docker compose build app
+        (cd "$variant" && cargo build --release --locked) && docker compose build app &&
+            docker image inspect "${COMPOSE_PROJECT_NAME}-${variant}:benchmark" |
+                python3 benchmark/image-content.py >"$matrix_dir/app-image-$variant.json"
     ) >"$matrix_dir/build-$variant.log" 2>&1; then
         touch "$matrix_dir/built-$variant"
+        built_any=1
     else
         tail -20 "$matrix_dir/build-$variant.log" >&2
     fi
 done
+if [[ "$FEED_MODE" == write ]] && (( built_any )); then
+    printf '\n=== Preparing verified write-feed template ===\n'
+    build_write_template 2>&1 | tee "$matrix_dir/write-template.log"
+fi
+
 for ((repeat = START_REPEAT; repeat < START_REPEAT + REPEATS; repeat++)); do
     for ((slot = 0; slot < ${#variants[@]}; slot++)); do
         variant=${variants[(slot + repeat - 1) % ${#variants[@]}]}
@@ -414,7 +478,8 @@ done
 if (( prepare_only && matrix_status == 0 )); then
     keep_running=1
 elif (( ! prepare_only )); then
-    python3 benchmark/report.py "$matrix_dir" --repeats "$REPEATS" >"$matrix_dir/report.md"
+    python3 benchmark/report.py "$matrix_dir" --repeats "$REPEATS" \
+        --minimum-samples "$MINIMUM_SAMPLES" >"$matrix_dir/report.md"
     printf 'Report: %s/report.md\n' "$matrix_dir"
 fi
 exit "$matrix_status"

@@ -916,58 +916,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-social-api"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64",
- "hmac 0.12.1",
- "jiff",
- "mime",
- "rust-social-core",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
-]
-
-[[package]]
-name = "rust-social-benchmark"
-version = "0.1.0"
-dependencies = [
- "axum",
- "rust-social-api",
- "rust-social-core",
- "rust-social-sqlx",
- "sqlx",
- "tokio",
-]
-
-[[package]]
-name = "rust-social-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "jiff",
- "serde_json",
- "serde_urlencoded",
- "tokio",
-]
-
-[[package]]
-name = "rust-social-sqlx"
-version = "0.1.0"
-dependencies = [
- "jiff",
- "rust-social-core",
- "serde_json",
- "sqlx",
- "time",
- "tokio",
-]
-
-[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1162,6 +1110,58 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rust-social-api"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64",
+ "hmac 0.12.1",
+ "jiff",
+ "mime",
+ "rust-social-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-benchmark"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rust-social-api",
+ "rust-social-core",
+ "rust-social-sqlx",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "jiff",
+ "serde_json",
+ "serde_urlencoded",
+ "tokio",
+]
+
+[[package]]
+name = "rust-social-sqlx"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "rust-social-core",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
 ]
 
 [[package]]

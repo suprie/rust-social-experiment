@@ -41,7 +41,7 @@ info:
     p=4, a 16-byte salt, and a 32-byte tag. Verify a dummy hash of the same cost
     for an unknown username. Issue an HS256 JWT with a shared configured key of
     at least 32 random bytes, iss=rust-social, aud=rust-social-api, sub set to the user ID,
-    integer iat and exp timestamps in Unix seconds, and exp=iat+3600. Protected
+    integer iat and exp timestamps in Unix seconds, and exp=iat+86400. Protected
     routes verify the pinned algorithm, signature, claims, expiry (zero clock
     tolerance), and that the subject exists. Pre-issue tokens when benchmarking
     protected routes so password hashing contributes to the login test only.
@@ -624,7 +624,7 @@ components:
           const: Bearer
         expires_in:
           type: integer
-          const: 3600
+          const: 86400
         user:
           $ref: '#/components/schemas/UserSummary'
     UserSummary:
